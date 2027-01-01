@@ -454,6 +454,10 @@ private class FloatingWakeVoiceSession(context: Context) : VoiceInteractionSessi
                         ?.onVoiceSessionMinimizedChanged(wakeToken, minimized)
                 }
             },
+            onSystemAudibleChanged = { audible ->
+                KoinJavaComponent.getKoin().getOrNull<AssistantOverlayCoordinator>()
+                    ?.onVoiceSessionAudibilityChanged(wakeToken, audible)
+            },
             onTouchableBoundsChanged = { bounds ->
                 // Rotation may move a hidden orb. Only the published region is suppressed.
                 if (touchable != bounds) {
@@ -613,7 +617,8 @@ private class FloatingWakeVoiceSession(context: Context) : VoiceInteractionSessi
         val acting = koin.get<PhoneUseManager>().acting
         val token = WakeSessionToken()
         sessionToken = token
-        coordinator.onVoiceSessionShown(token, stash?.conversationId)
+        // A retry can reuse an already hidden host. setCaptureHidden then has no change to publish.
+        coordinator.onVoiceSessionShown(token, stash?.conversationId, visible = !hidden)
         driver?.onHide()
         driver = null
         conversationId = null
@@ -686,6 +691,10 @@ private class FloatingWakeVoiceSession(context: Context) : VoiceInteractionSessi
     private fun setCaptureHidden(value: Boolean) {
         if (hidden == value) return
         hidden = value
+        sessionToken?.let { token ->
+            KoinJavaComponent.getKoin().getOrNull<AssistantOverlayCoordinator>()
+                ?.onVoiceSessionVisualChanged(token, visible = !value)
+        }
         if (!value) compose?.requestLayout()
         val host = requireNotNull(window.window)
         host.attributes = host.attributes.apply { alpha = if (value) 0f else 1f }

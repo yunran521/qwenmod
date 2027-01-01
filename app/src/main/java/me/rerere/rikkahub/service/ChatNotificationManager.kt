@@ -1,25 +1,32 @@
 package me.rerere.rikkahub.service
 
 import android.app.Application
+import android.app.KeyguardManager
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Context
 import android.os.Bundle
+import android.os.PowerManager
 import android.os.SystemClock
 import androidx.core.app.NotificationCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.ProcessLifecycleOwner
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.plus
+import me.rerere.ai.agent.AgentFinishReason
 import me.rerere.ai.ui.UIMessage
 import me.rerere.rikkahub.AppScope
 import me.rerere.rikkahub.CHAT_COMPLETED_NOTIFICATION_CHANNEL_ID
+import me.rerere.rikkahub.CHAT_COMPLETED_SILENT_NOTIFICATION_CHANNEL_ID
 import me.rerere.rikkahub.CHAT_LIVE_UPDATE_NOTIFICATION_CHANNEL_ID
 import me.rerere.rikkahub.R
 import me.rerere.rikkahub.data.datastore.SettingsStore
@@ -38,6 +45,7 @@ internal fun AssistantOverlayCoordinator.isHostedInAssistantOverlay(conversation
 // Live Update 通知节流间隔：流式输出每个chunk都会触发一次更新，
 // notify() 是 binder IPC 且系统本身会对高频更新限流，必须在应用侧节流
 private const val LIVE_UPDATE_NOTIFICATION_THROTTLE_MS = 1000L
+
 // 生成结束后，“完成”状态在 Live Update / 流体云上多保留 5 秒再收起
 internal const val LIVE_UPDATE_COMPLETED_HOLD_MS = 5000L
 internal const val LIVE_UPDATE_EXTRA_COMPLETED = "me.rerere.rikkahub.live_update_completed"
@@ -49,6 +57,7 @@ internal class ChatNotificationOwners(private val cancel: (Int) -> Unit) {
     private val liveUpdateLastSentAt = mutableMapOf<Uuid, Long>()
     private var liveUpdateOwner: Uuid? = null
     private var lastCompletedNotificationConversationId: Uuid? = null
+    private var lastCompletedNotificationSilent = false
 
     fun postLiveUpdate(conversationId: Uuid, now: Long, post: () -> Boolean) {
         val lastSentAt = liveUpdateLastSentAt[conversationId]
@@ -67,8 +76,39 @@ internal class ChatNotificationOwners(private val cancel: (Int) -> Unit) {
         return posted
     }
 
-    fun postCompleted(conversationId: Uuid, post: () -> Boolean) {
-        if (post()) lastCompletedNotificationConversationId = conversationId
+    fun postCompleted(conversationId: Uuid, silent: Boolean = false, post: () -> Boolean) {
+        if (post()) {
+            lastCompletedNotificationConversationId = conversationId
+            lastCompletedNotificationSilent = silent
+        }
+    }
+
+    /** Check the observed route and post under one lock so a concurrent rebind cannot change the decision. */
+    fun postCompletedGuarded(
+        event: AppEvent.ChatGenerationEnded,
+        coordinator: AssistantOverlayCoordinator,
+        observedRevision: Long,
+        screenVisible: Boolean,
+        post: (NotificationSilence) -> Boolean,
+    ) {
+        val kind = when (event.finishReason) {
+            AgentFinishReason.Completed -> NotificationKind.COMPLETION
+            is AgentFinishReason.AwaitingApproval -> NotificationKind.APPROVAL
+            else -> NotificationKind.ERROR
+        }
+        coordinator.withNotificationPresenceLock {
+            val snapshot = coordinator.currentPresenceFor(event.conversationId, observedRevision)
+                ?: NotificationPresenceSnapshot.Empty
+            // A locked or sleeping display cannot prove a visual route. TTS is independent.
+            val presence = if (screenVisible) snapshot else snapshot.copy(visible = false)
+            val silence = NotificationSilencePolicy(
+                kind = kind,
+                presence = presence.toPolicyPresence(),
+                systemAudible = presence.systemAudible,
+                sameConversation = presence.conversationId == event.conversationId,
+            )
+            postCompleted(event.conversationId, silent = silence == NotificationSilence.SILENT) { post(silence) }
+        }
     }
 
     fun cancelLiveUpdateNotification(conversationId: Uuid) {
@@ -91,12 +131,57 @@ internal class ChatNotificationOwners(private val cancel: (Int) -> Unit) {
         coordinator.state.map { it.activeSession?.conversationId }.distinctUntilChanged().collect { boundId ->
             if (boundId == null) return@collect
             // 悬浮球/悬浮小窗开始对话时，Live Update 仍要跟随生成进度展示在流体云/胶囊上；
-            // 只有“生成完成”通知在打开对应会话后需要清掉。
-            if (lastCompletedNotificationConversationId == boundId) {
+            // 打开对应会话时仅清掉普通完成通知，静默完成通知保留在通知中心。
+            if (lastCompletedNotificationConversationId == boundId && !lastCompletedNotificationSilent) {
                 lastCompletedNotificationConversationId = null
+                lastCompletedNotificationSilent = false
                 cancel(COMPLETED_NOTIFICATION_ID)
             }
         }
+    }
+}
+
+/** All operations, including timer expiry, run on the manager's serial delivery dispatcher. */
+internal class ChatCompletionDelivery(
+    private val scope: CoroutineScope,
+    private val isForeground: () -> Boolean,
+    private val notificationsEnabled: () -> Boolean,
+    private val forgetLiveUpdate: (Uuid) -> Unit,
+    private val post: (AppEvent.ChatGenerationEnded, Long) -> Unit,
+) {
+    private class Pending(val event: AppEvent.ChatGenerationEnded, val revision: Long, val timer: Job)
+
+    private var pending: Pending? = null
+
+    fun isHolding(conversationId: Uuid) = pending?.event?.conversationId == conversationId
+
+    fun interrupt(nextConversationId: Uuid) {
+        val held = pending ?: return
+        pending = null
+        held.timer.cancel()
+        // The next foreground service may already own the shared Live Update ID.
+        val event = held.event
+        forgetLiveUpdate(event.conversationId)
+        // A retry supersedes its own alert. A different chat must not swallow an approval or error.
+        if (event.conversationId != nextConversationId && event.finishReason != AgentFinishReason.Completed) {
+            postIfAllowed(event, held.revision)
+        }
+    }
+
+    fun hold(event: AppEvent.ChatGenerationEnded, observedRevision: Long, onExpiry: () -> Unit) {
+        val timer = scope.launch {
+            delay(LIVE_UPDATE_COMPLETED_HOLD_MS)
+            if (pending?.timer !== coroutineContext.job) return@launch
+            pending = null
+            onExpiry()
+            postIfAllowed(event, observedRevision)
+        }
+        pending = Pending(event, observedRevision, timer)
+    }
+
+    fun postIfAllowed(event: AppEvent.ChatGenerationEnded, observedRevision: Long) {
+        if (event.contentPreview == null || isForeground() || !notificationsEnabled()) return
+        post(event, observedRevision)
     }
 }
 
@@ -114,10 +199,17 @@ class ChatNotificationManager(
 ) {
     private val isForeground = MutableStateFlow(false)
     private val notifications = ChatNotificationOwners(context::cancelNotification)
+
     // Serialize每个非挂起的发布/归属变更，以及完成态 5 秒保留的到期清理。
     private val delivery = Dispatchers.Default.limitedParallelism(1)
-    private var liveUpdateHoldJob: Job? = null
-    private var heldConversationId: Uuid? = null
+    private val completion = ChatCompletionDelivery(
+        scope = appScope + delivery,
+        isForeground = { isForeground.value },
+        notificationsEnabled = { settingsStore.settingsFlow.value.displaySetting.enableNotificationOnMessageGeneration },
+        forgetLiveUpdate = ::forgetLiveUpdate,
+        post = ::postCompletedNotification,
+    )
+
     // 只有产生过 ChatGenerationUpdate 的会话在这里；和前台服务快照一起判断是否还有别的生成
     private val activeConversations = mutableSetOf<Uuid>()
 
@@ -148,12 +240,6 @@ class ChatNotificationManager(
         }
     }
 
-    private fun cancelLiveUpdateHold() {
-        liveUpdateHoldJob?.cancel()
-        liveUpdateHoldJob = null
-        heldConversationId = null
-    }
-
     private fun cancelLiveUpdate(conversationId: Uuid) {
         notifications.cancelLiveUpdateNotification(conversationId)
         liveUpdateStatus.clear(conversationId)
@@ -171,7 +257,7 @@ class ChatNotificationManager(
 
     private fun handleGenerationStarted(event: AppEvent.ChatGenerationStarted) {
         activeConversations += event.conversationId
-        cancelLiveUpdateHold()
+        completion.interrupt(event.conversationId)
         liveUpdateStatus.clear(event.conversationId)
         val displaySetting = settingsStore.settingsFlow.value.displaySetting
         if (!displaySetting.enableNotificationOnMessageGeneration) return
@@ -187,7 +273,7 @@ class ChatNotificationManager(
     private fun handleGenerationUpdate(event: AppEvent.ChatGenerationUpdate) {
         activeConversations += event.conversationId
         // 新一轮流式更新到来，上一轮“完成”状态的保留计时不再有效
-        cancelLiveUpdateHold()
+        completion.interrupt(event.conversationId)
         // Live Update 与悬浮球/悬浮小窗并存：即使通过悬浮窗对话或在应用前台，
         // 也让流体云 / 原子岛 / Now Bar / Live Updates 跟随生成进度更新。
         val displaySetting = settingsStore.settingsFlow.value.displaySetting
@@ -207,7 +293,10 @@ class ChatNotificationManager(
 
     private fun handleGenerationEnded(event: AppEvent.ChatGenerationEnded) {
         // 取消生成时 finally 与 catch 可能连续发出两条结束事件，保留已经发布的完成态
-        if (liveUpdateHoldJob?.isActive == true && heldConversationId == event.conversationId) return
+        if (completion.isHolding(event.conversationId)) return
+        // Capture before the Live Update hold. A hide or switch during the delay invalidates silence
+        // even if the same conversation is visible again when the notification is delivered.
+        val observedRevision = overlayCoordinator.notificationPresence.value.revision
         activeConversations.remove(event.conversationId)
         val otherRunning = hasOtherActiveGenerations(event.conversationId)
 
@@ -216,9 +305,9 @@ class ChatNotificationManager(
             displaySetting.enableNotificationOnMessageGeneration &&
                 displaySetting.enableLiveUpdateNotification
         if (!liveUpdateEnabled) {
-            cancelLiveUpdateHold()
+            completion.interrupt(event.conversationId)
             cancelLiveUpdate(event.conversationId)
-            maybePostCompletedNotification(event)
+            completion.postIfAllowed(event, observedRevision)
             return
         }
 
@@ -231,13 +320,13 @@ class ChatNotificationManager(
 
         if (otherRunning) {
             // 还有其他生成正在进行：不能把它的 Live Update 覆盖成本会话的“完成”状态
-            cancelLiveUpdateHold()
+            completion.interrupt(event.conversationId)
             cancelLiveUpdate(event.conversationId)
-            maybePostCompletedNotification(event)
+            completion.postIfAllowed(event, observedRevision)
             return
         }
 
-        cancelLiveUpdateHold()
+        completion.interrupt(event.conversationId)
         val posted = notifications.postLiveUpdateFinal(event.conversationId) {
             val ok = sendLiveUpdateCompletedNotification(event.conversationId, event.senderName, contentPreview)
             if (ok) {
@@ -249,15 +338,11 @@ class ChatNotificationManager(
         }
         if (!posted) {
             cancelLiveUpdate(event.conversationId)
-            maybePostCompletedNotification(event)
+            completion.postIfAllowed(event, observedRevision)
             return
         }
 
-        heldConversationId = event.conversationId
-        liveUpdateHoldJob = appScope.launch(delivery) {
-            delay(LIVE_UPDATE_COMPLETED_HOLD_MS)
-            liveUpdateHoldJob = null
-            heldConversationId = null
+        completion.hold(event, observedRevision) {
             when {
                 hasOtherActiveGenerations(event.conversationId) ->
                     forgetLiveUpdate(event.conversationId)
@@ -267,17 +352,22 @@ class ChatNotificationManager(
                     // 通知 ID 已被新一轮生成的前台服务覆盖，不能误取消
                     forgetLiveUpdate(event.conversationId)
             }
-            maybePostCompletedNotification(event)
         }
     }
 
-    private fun maybePostCompletedNotification(event: AppEvent.ChatGenerationEnded) {
-        if (overlayCoordinator.isHostedInAssistantOverlay(event.conversationId)) return
+    private fun postCompletedNotification(event: AppEvent.ChatGenerationEnded, observedRevision: Long) {
         val contentPreview = event.contentPreview ?: return
-        if (isForeground.value) return
-        if (!settingsStore.settingsFlow.value.displaySetting.enableNotificationOnMessageGeneration) return
-        notifications.postCompleted(event.conversationId) {
-            sendGenerationDoneNotification(event.conversationId, event.senderName, contentPreview)
+        val screenVisible = runCatching {
+            context.getSystemService(PowerManager::class.java)?.isInteractive == true &&
+                context.getSystemService(KeyguardManager::class.java)?.isKeyguardLocked == false
+        }.getOrDefault(false)
+        notifications.postCompletedGuarded(
+            event,
+            overlayCoordinator,
+            observedRevision,
+            screenVisible,
+        ) { silence ->
+            sendGenerationDoneNotification(event.conversationId, event.senderName, contentPreview, silence)
         }
     }
 
@@ -295,16 +385,18 @@ class ChatNotificationManager(
     private fun sendGenerationDoneNotification(
         conversationId: Uuid,
         senderName: String,
-        contentPreview: String
+        contentPreview: String,
+        silence: NotificationSilence,
     ): Boolean {
+        val silent = silence == NotificationSilence.SILENT
         return context.sendNotification(
-            channelId = CHAT_COMPLETED_NOTIFICATION_CHANNEL_ID,
+            channelId = if (silent) CHAT_COMPLETED_SILENT_NOTIFICATION_CHANNEL_ID else CHAT_COMPLETED_NOTIFICATION_CHANNEL_ID,
             notificationId = COMPLETED_NOTIFICATION_ID
         ) {
             title = senderName
             content = contentPreview
             autoCancel = true
-            useDefaults = true
+            useDefaults = !silent
             category = NotificationCompat.CATEGORY_MESSAGE
             contentIntent = getPendingIntent(context, conversationId, preferFloatingPanel = false)
         }

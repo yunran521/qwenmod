@@ -3,6 +3,9 @@ package me.rerere.rikkahub.assistant
 import android.Manifest
 import android.content.Context
 import android.content.pm.PackageManager
+import android.media.AudioAttributes
+import android.media.AudioFocusRequest
+import android.media.AudioManager
 import android.util.Log
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -14,6 +17,7 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
@@ -30,6 +34,7 @@ import me.rerere.rikkahub.data.datastore.getSelectedASRProvider
 import me.rerere.rikkahub.data.datastore.getSelectedTTSProvider
 import me.rerere.rikkahub.service.ChatService
 import me.rerere.rikkahub.service.FloatingWakePrefs
+import me.rerere.rikkahub.service.NotificationAudioState
 import me.rerere.rikkahub.service.VoiceTurnHandle
 import me.rerere.rikkahub.ui.pages.chat.createVoiceAsr
 import me.rerere.rikkahub.utils.extractQuotedContentAsText
@@ -40,9 +45,80 @@ import me.rerere.tts.model.PlaybackStatus
 import me.rerere.tts.provider.TTSManager
 import okhttp3.OkHttpClient
 import java.io.Closeable
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.uuid.Uuid
 
 enum class AssistantVoicePhase { IDLE, CONNECTING, LISTENING, FINALIZING_ASR, THINKING_STREAMING, SPEAKING_TTS, ERROR }
+
+private const val TTS_PLAYBACK_POLL_INTERVAL_MS = 100L
+private const val TTS_PLAYBACK_TIMEOUT_MS = 60_000L
+
+/** Terminal observations for the bounded TTS completion loop. */
+internal enum class AssistantTtsPlaybackTerminal {
+    COMPLETED,
+    NO_AUDIO,
+    AUDIO_FOCUS_LOST,
+    TIMEOUT,
+}
+
+/** A provider or player error is terminal and should surface through the voice error state. */
+internal class AssistantTtsPlaybackException(message: String) : IllegalStateException(message)
+
+/** Hold transient focus only for the lifetime of this player, including interrupted playback. */
+internal inline fun withAssistantTtsFocus(
+    request: () -> Boolean,
+    abandon: () -> Unit,
+    play: () -> Unit,
+) {
+    if (!request()) return
+    try {
+        play()
+    } finally {
+        abandon()
+    }
+}
+
+/**
+ * Wait for one TTS request to reach a terminal state. Playback can briefly report [Playing]
+ * before [isSpeaking] changes, so completion is based on both signals. An idle/ended player
+ * before the first speaking observation is still terminal and must not leave the voice phase in
+ * SPEAKING_TTS. The timeout bounds providers that never produce audio or a terminal state.
+ */
+internal suspend fun awaitAssistantTtsPlayback(
+    playbackState: StateFlow<me.rerere.tts.model.PlaybackState>,
+    isSpeaking: StateFlow<Boolean>,
+    error: StateFlow<String?>,
+    audioFocusGranted: () -> Boolean,
+    timeoutMs: Long = TTS_PLAYBACK_TIMEOUT_MS,
+    onState: (me.rerere.tts.model.PlaybackState, String?, Boolean) -> Unit = { _, _, _ -> },
+): AssistantTtsPlaybackTerminal {
+    return try {
+        withTimeout<AssistantTtsPlaybackTerminal>(timeoutMs) {
+            var started = false
+            while (true) {
+                val playback = playbackState.value
+                val playbackError = error.value
+                val speaking = isSpeaking.value
+                onState(playback, playbackError, speaking)
+                if (playbackError != null || playback.status == PlaybackStatus.Error) {
+                    throw AssistantTtsPlaybackException(
+                        playbackError ?: playback.errorMessage ?: "TTS playback failed",
+                    )
+                }
+                if (speaking) started = true
+                if (!audioFocusGranted()) return@withTimeout AssistantTtsPlaybackTerminal.AUDIO_FOCUS_LOST
+                if (started && !speaking) return@withTimeout AssistantTtsPlaybackTerminal.COMPLETED
+                if (!started && !speaking && playback.status in setOf(PlaybackStatus.Idle, PlaybackStatus.Ended)) {
+                    return@withTimeout AssistantTtsPlaybackTerminal.NO_AUDIO
+                }
+                delay(TTS_PLAYBACK_POLL_INTERVAL_MS)
+            }
+            error("TTS completion loop unexpectedly exited")
+        }
+    } catch (_: TimeoutCancellationException) {
+        AssistantTtsPlaybackTerminal.TIMEOUT
+    }
+}
 
 internal data class AssistantCapture(val recorder: ASRController, val serverVad: Boolean)
 
@@ -64,6 +140,7 @@ class AssistantVoiceCoordinator internal constructor(
     private val screenContextSupplier: suspend () -> AssistantTurnContext?,
     private val send: AssistantStageLatencyLogger.Turn?.(List<UIMessagePart>) -> VoiceTurnHandle?,
     private val speak: (suspend AssistantStageLatencyLogger.Turn?.(String) -> Unit)? = null,
+    private val onSystemAudibleChanged: (Boolean) -> Unit = {},
     private val latency: AssistantStageLatencyLogger? = null,
     private val noSpeechTimeoutMs: Long,
     private val checkAdmission: () -> Unit = {},
@@ -92,6 +169,7 @@ class AssistantVoiceCoordinator internal constructor(
         noSpeechTimeoutMs: Long = 25_000L,
         userAttachmentsSupplier: () -> List<UIMessagePart> = { emptyList() },
         onUserAttachmentsConsumed: () -> Unit = {},
+        onSystemAudibleChanged: (Boolean) -> Unit = {},
     ) : this(
         scope = scope,
         strings = context::getString,
@@ -129,22 +207,62 @@ class AssistantVoiceCoordinator internal constructor(
             if (settings.displaySetting.ttsOnlyReadOutsideBrackets) text = text.removeBracketedContent() ?: text
             text = text.stripMarkdown()
             if (provider != null && text.isNotBlank()) {
-                val player = TtsController(context.applicationContext, ttsManager)
-                try {
-                    player.setProvider(provider)
-                    player.setSpeed(settings.defaultTTSPlaybackSpeed)
-                    player.speak(text)
-                    combine(player.isSpeaking, player.error, player.playbackState) { speaking, error, playback ->
-                        check(error == null) { error.orEmpty() }
-                        // speak() also covers synthesis/buffering; wait for the playback signal.
-                        if (playback.status == PlaybackStatus.Playing) trace?.firstAudio()
-                        !speaking
-                    }.first { it }
-                } finally {
-                    player.dispose()
+                val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+                val focusGranted = AtomicBoolean(false)
+                val focusRequest = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK)
+                    .setAudioAttributes(
+                        AudioAttributes.Builder()
+                            .setUsage(AudioAttributes.USAGE_MEDIA)
+                            .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                            .build(),
+                    )
+                    .setAcceptsDelayedFocusGain(false)
+                    .setOnAudioFocusChangeListener { change ->
+                        focusGranted.set(change == AudioManager.AUDIOFOCUS_GAIN)
+                    }
+                    .build()
+                withAssistantTtsFocus(
+                    request = { audioManager.requestAudioFocus(focusRequest) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED },
+                    abandon = { audioManager.abandonAudioFocusRequest(focusRequest) },
+                ) {
+                    focusGranted.set(true)
+                    val player = TtsController(context.applicationContext, ttsManager)
+                    try {
+                        player.setProvider(provider)
+                        player.setSpeed(settings.defaultTTSPlaybackSpeed)
+                        player.speak(text)
+                        awaitAssistantTtsPlayback(
+                            playbackState = player.playbackState,
+                            isSpeaking = player.isSpeaking,
+                            error = player.error,
+                            audioFocusGranted = focusGranted::get,
+                            onState = { playback, error, speaking ->
+                                val volume = runCatching {
+                                    audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)
+                                }.getOrDefault(0)
+                                val muted = runCatching {
+                                    audioManager.isStreamMute(AudioManager.STREAM_MUSIC)
+                                }.getOrDefault(true)
+                                onSystemAudibleChanged(
+                                    NotificationAudioState(
+                                        speaking = speaking,
+                                        playbackPlaying = playback.status == PlaybackStatus.Playing,
+                                        volume = volume,
+                                        muted = muted,
+                                        audioFocusGranted = focusGranted.get(),
+                                        ttsError = error != null || playback.status == PlaybackStatus.Error,
+                                    ).systemAudible,
+                                )
+                                if (playback.status == PlaybackStatus.Playing) trace?.firstAudio()
+                            },
+                        )
+                    } finally {
+                        player.dispose()
+                    }
                 }
             }
         },
+        onSystemAudibleChanged = onSystemAudibleChanged,
         noSpeechTimeoutMs = noSpeechTimeoutMs,
     )
 
@@ -335,7 +453,12 @@ class AssistantVoiceCoordinator internal constructor(
                         if (reply == null) break // Withdrawn or handed off; a blank reply is still a completed turn.
                         if (speak != null && reply.isNotBlank() && speaker.value && (typed == null || autoPlay())) {
                             phase.value = AssistantVoicePhase.SPEAKING_TTS
-                            speak(trace, reply)
+                            try {
+                                speak(trace, reply)
+                            } finally {
+                                // A cancelled or failed speaker must never leave a stale audible route.
+                                onSystemAudibleChanged(false)
+                            }
                             spoke = true
                         }
                     } finally {

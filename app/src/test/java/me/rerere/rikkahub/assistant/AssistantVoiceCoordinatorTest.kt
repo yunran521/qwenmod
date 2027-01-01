@@ -4,7 +4,10 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.async
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runCurrent
@@ -19,11 +22,97 @@ import me.rerere.rikkahub.R
 import me.rerere.rikkahub.overlayTestStrings
 import me.rerere.rikkahub.service.VoiceTurnHandle
 import me.rerere.rikkahub.ui.assistant.cancelListeningIfUncommitted
+import me.rerere.tts.model.PlaybackState
+import me.rerere.tts.model.PlaybackStatus
 import org.junit.Assert.*
 import org.junit.Test
 import kotlin.uuid.Uuid
 
 class AssistantVoiceCoordinatorTest {
+    @Test fun transientFocusIsReleasedOnceOnCancellationCompletionAndFailure() = runTest {
+        var releases = 0
+        val release = { releases += 1 }
+        val playback = launch {
+            withAssistantTtsFocus(request = { true }, abandon = release) { awaitCancellation() }
+        }
+        runCurrent()
+        assertEquals(0, releases)
+        playback.cancelAndJoin()
+        assertEquals(1, releases)
+
+        withAssistantTtsFocus(request = { true }, abandon = release) { }
+        assertEquals(2, releases)
+        try {
+            withAssistantTtsFocus(request = { true }, abandon = release) {
+                throw AssistantTtsPlaybackException("decoder")
+            }
+            fail("Playback failure must propagate")
+        } catch (e: AssistantTtsPlaybackException) {
+            assertEquals("decoder", e.message)
+        }
+        assertEquals(3, releases)
+        withAssistantTtsFocus(request = { false }, abandon = release) { fail("No focus was granted") }
+        assertEquals(3, releases)
+    }
+
+    @Test fun ttsCompletionLoopHasExplicitTerminalStatesAndADeadline() = runTest {
+        val playback = MutableStateFlow(PlaybackState())
+        val speaking = MutableStateFlow(false)
+        val error = MutableStateFlow<String?>(null)
+
+        assertEquals(
+            AssistantTtsPlaybackTerminal.NO_AUDIO,
+            awaitAssistantTtsPlayback(playback, speaking, error, audioFocusGranted = { true }),
+        )
+
+        playback.value = PlaybackState(status = PlaybackStatus.Playing)
+        speaking.value = true
+        val completed = backgroundScope.async {
+            awaitAssistantTtsPlayback(playback, speaking, error, audioFocusGranted = { true })
+        }
+        runCurrent()
+        speaking.value = false
+        playback.value = PlaybackState(status = PlaybackStatus.Ended)
+        runCurrent()
+        assertEquals(AssistantTtsPlaybackTerminal.COMPLETED, completed.await())
+
+        playback.value = PlaybackState(status = PlaybackStatus.Error, errorMessage = "decoder")
+        try {
+            awaitAssistantTtsPlayback(playback, speaking, error, audioFocusGranted = { true })
+            fail("TTS errors must terminate the completion loop")
+        } catch (e: AssistantTtsPlaybackException) {
+            assertEquals("decoder", e.message)
+        }
+
+        playback.value = PlaybackState(status = PlaybackStatus.Playing)
+        assertEquals(
+            AssistantTtsPlaybackTerminal.AUDIO_FOCUS_LOST,
+            awaitAssistantTtsPlayback(playback, speaking, error, audioFocusGranted = { false }),
+        )
+
+        assertEquals(
+            AssistantTtsPlaybackTerminal.TIMEOUT,
+            awaitAssistantTtsPlayback(
+                playback,
+                speaking,
+                error,
+                audioFocusGranted = { true },
+                timeoutMs = 1L,
+            ),
+        )
+
+        val cancelled = backgroundScope.launch {
+            awaitAssistantTtsPlayback(
+                MutableStateFlow(PlaybackState(status = PlaybackStatus.Buffering)),
+                MutableStateFlow(false),
+                MutableStateFlow<String?>(null),
+                audioFocusGranted = { true },
+            )
+        }
+        runCurrent()
+        cancelled.cancelAndJoin()
+    }
+
     @Test fun minimizeDisposesCaptureButKeepsCommittedSpeechAndItsWaiter() = runTest {
         val rig = Rig(this)
         val voice = rig.voice
@@ -84,6 +173,21 @@ class AssistantVoiceCoordinatorTest {
         assertEquals(AssistantVoicePhase.LISTENING, r.voice.voicePhase.value)
     }
 
+    @Test fun interruptedAutomaticTtsClearsAudibilityRoute() = runTest {
+        val r = Rig(this)
+        r.voice.setTtsEnabled(true)
+        r.reply.complete("answer")
+        r.voice.startListening()
+        runCurrent()
+        r.recorder.state.value = ASRState(voiceTurn = ASRVoiceTurn("a", true, "voice"))
+        runCurrent()
+        assertEquals(AssistantVoicePhase.SPEAKING_TTS, r.voice.voicePhase.value)
+        assertTrue(r.audibility.contains(true))
+        r.voice.interruptResponse()
+        runCurrent()
+        assertEquals(false, r.audibility.last())
+    }
+
     private class Recorder : ASRController {
         override val state = MutableStateFlow(ASRState())
         var disposed = false
@@ -116,6 +220,7 @@ class AssistantVoiceCoordinatorTest {
         var permission = true
         val spoken = mutableListOf<String>()
         var playbackStopped = false
+        val audibility = mutableListOf<Boolean>()
         var attachments: List<UIMessagePart> = emptyList()
         var consumed = 0
         var reject = false
@@ -136,7 +241,16 @@ class AssistantVoiceCoordinatorTest {
                 VoiceTurnHandle(Uuid.random(), reply)
             },
             autoPlay = { autoPlay },
-            speak = { spoken.add(it); try { awaitCancellation() } finally { playbackStopped = true } },
+            onSystemAudibleChanged = { audibility += it },
+            speak = {
+                spoken.add(it)
+                audibility += true
+                try {
+                    awaitCancellation()
+                } finally {
+                    playbackStopped = true
+                }
+            },
             noSpeechTimeoutMs = 1_000,
         )
     }

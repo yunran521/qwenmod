@@ -113,6 +113,9 @@ val appModule = module {
                     AssistantVoiceCoordinator(
                         context = get(), scope = scope, conversationId = id, chatService = chat,
                         settingsStore = get(), client = get(), ttsManager = get(), screenContextSupplier = supplier,
+                        onSystemAudibleChanged = { audible ->
+                            get<AssistantOverlayCoordinator>().onConversationAudibilityChanged(id, audible)
+                        },
                     )
                 },
             )

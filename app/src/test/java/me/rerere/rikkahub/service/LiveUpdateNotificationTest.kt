@@ -85,9 +85,11 @@ class LiveUpdateNotificationTest {
 
         val ended = manager
             .substringAfter("private fun handleGenerationEnded")
-            .substringBefore("private fun maybePostCompletedNotification")
+            .substringBefore("private fun postCompletedNotification")
         assertTrue("postLiveUpdateFinal" in ended)
-        assertTrue("delay(LIVE_UPDATE_COMPLETED_HOLD_MS)" in ended)
+        assertTrue("completion.hold(event, observedRevision)" in ended)
+        val hold = manager.substringAfter("fun hold(event:").substringBefore("fun postIfAllowed")
+        assertTrue("delay(LIVE_UPDATE_COMPLETED_HOLD_MS)" in hold)
         assertTrue("isCompletedLiveUpdateShowing" in ended)
 
         val service = appSources.resolve("service/ChatGenerationForegroundService.kt").readText()
