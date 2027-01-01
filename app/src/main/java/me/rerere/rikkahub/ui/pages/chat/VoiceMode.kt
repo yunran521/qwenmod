@@ -136,6 +136,8 @@ internal fun createVoiceAsr(
     client: OkHttpClient,
     provider: ASRProviderSetting,
     assistantSession: Boolean = false,
+    requestAudioFocus: Boolean = true,
+    audioSource: Int = android.media.MediaRecorder.AudioSource.VOICE_COMMUNICATION,
 ): ASRController {
     check(assistantSession || provider.supportsServerVadVoiceMode) {
         context.getString(R.string.chat_page_voice_no_endpointing)
@@ -155,27 +157,27 @@ internal fun createVoiceAsr(
         is ASRProviderSetting.AndroidOnDevice -> AndroidOnDeviceASRController(context, provider, singleTurn = true)
         is ASRProviderSetting.OpenAIRealtime -> {
             check(provider.apiKey.isNotBlank()) { context.getString(R.string.chat_page_voice_configure_key) }
-            OpenAIRealtimeASRController(context, client, provider)
+            OpenAIRealtimeASRController(context, client, provider, audioSource)
         }
         is ASRProviderSetting.DashScope -> {
             check(provider.apiKey.isNotBlank()) { context.getString(R.string.chat_page_voice_configure_key) }
-            DashScopeASRController(context, client, provider)
+            DashScopeASRController(context, client, provider, audioSource)
         }
         is ASRProviderSetting.Volcengine -> {
             check(provider.apiKey.isNotBlank()) { context.getString(R.string.chat_page_voice_configure_key) }
-            VolcengineASRController(context, client, provider)
+            VolcengineASRController(context, client, provider, audioSource)
         }
         is ASRProviderSetting.MiMo -> {
             check(provider.apiKey.isNotBlank()) { context.getString(R.string.chat_page_voice_configure_key) }
-            MiMoASRController(context, client, provider)
+            MiMoASRController(context, client, provider, audioSource)
         }
         is ASRProviderSetting.Step -> {
             check(provider.apiKey.isNotBlank()) { context.getString(R.string.chat_page_voice_configure_key) }
-            StepASRController(context, client, provider)
+            StepASRController(context, client, provider, audioSource)
         }
         is ASRProviderSetting.DeepSeek -> {
             check(provider.apiKey.isNotBlank()) { context.getString(R.string.chat_page_voice_configure_key) }
-            DeepSeekASRController(context, client, provider)
+            DeepSeekASRController(context, client, provider, audioSource)
         }
     }
     val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
@@ -189,7 +191,7 @@ internal fun createVoiceAsr(
         .build()
     return object : ASRController by delegate {
         override fun start(onTranscriptChange: (String) -> Unit) {
-            if (audioManager.requestAudioFocus(focus) != AudioManager.AUDIOFOCUS_REQUEST_GRANTED) {
+            if (requestAudioFocus && audioManager.requestAudioFocus(focus) != AudioManager.AUDIOFOCUS_REQUEST_GRANTED) {
                 check(assistantSession) { "Unable to acquire audio focus for the microphone. Try again later." }
                 // Android 15 may reject focus before the assistant window becomes foreground.
                 Log.w("AssistantVoice", "Audio focus denied at wake; continuing with permission-checked capture")
@@ -201,7 +203,7 @@ internal fun createVoiceAsr(
             try {
                 delegate.dispose()
             } finally {
-                audioManager.abandonAudioFocusRequest(focus)
+                if (requestAudioFocus) audioManager.abandonAudioFocusRequest(focus)
             }
         }
     }

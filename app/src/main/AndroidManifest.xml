@@ -25,6 +25,7 @@
   <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
   <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />
   <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+  <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
   <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
   <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
   <!-- MOD 3.8.25: 按需唤醒锁（聊天生成、手机操控等本机长任务期间持有，空闲即释放） -->
@@ -202,6 +203,10 @@
       android:name=".service.ChatGenerationForegroundService"
       android:exported="false"
       android:foregroundServiceType="dataSync|location" />
+    <service
+      android:name=".service.FloatingBallRecordingForegroundService"
+      android:exported="false"
+      android:foregroundServiceType="microphone" />
     <activity
       android:name=".ui.assistant.AssistantAttachmentActivity"
       android:configChanges="keyboardHidden|orientation|screenSize|smallestScreenSize|screenLayout|uiMode|density"

@@ -75,7 +75,8 @@ internal data class PendingTranscription(
 class OpenAIRealtimeASRController(
     private val context: Context,
     private val httpClient: OkHttpClient,
-    private val provider: ASRProviderSetting.OpenAIRealtime
+    private val provider: ASRProviderSetting.OpenAIRealtime,
+    private val audioSource: Int = MediaRecorder.AudioSource.VOICE_COMMUNICATION,
 ) : ASRController {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
@@ -216,7 +217,7 @@ class OpenAIRealtimeASRController(
                 .coerceAtLeast(4096)
 
             val recorder = AudioRecord(
-                MediaRecorder.AudioSource.VOICE_COMMUNICATION,
+                audioSource,
                 provider.sampleRate,
                 AudioFormat.CHANNEL_IN_MONO,
                 AudioFormat.ENCODING_PCM_16BIT,

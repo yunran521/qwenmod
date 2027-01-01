@@ -67,7 +67,8 @@ private const val MAX_RETRY = 3
 class StepASRController(
     private val context: Context,
     private val httpClient: OkHttpClient,
-    private val provider: ASRProviderSetting.Step
+    private val provider: ASRProviderSetting.Step,
+    private val audioSource: Int = MediaRecorder.AudioSource.VOICE_COMMUNICATION,
 ) : ASRController {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
@@ -159,7 +160,7 @@ class StepASRController(
                 .coerceAtLeast(4096)
 
             val recorder = AudioRecord(
-                MediaRecorder.AudioSource.VOICE_COMMUNICATION,
+                audioSource,
                 sampleRate,
                 AudioFormat.CHANNEL_IN_MONO,
                 AudioFormat.ENCODING_PCM_16BIT,

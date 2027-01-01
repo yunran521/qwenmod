@@ -47,7 +47,8 @@ private const val MAX_WEBSOCKET_QUEUE_BYTES = 100_000L
 class VolcengineASRController(
     private val context: Context,
     private val httpClient: OkHttpClient,
-    private val provider: ASRProviderSetting.Volcengine
+    private val provider: ASRProviderSetting.Volcengine,
+    private val audioSource: Int = MediaRecorder.AudioSource.VOICE_COMMUNICATION,
 ) : ASRController {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
@@ -220,7 +221,7 @@ class VolcengineASRController(
             val chunkSize = (SAMPLE_RATE * 2 * 200 / 1000).coerceAtLeast(minBufferSize)
 
             val recorder = AudioRecord(
-                MediaRecorder.AudioSource.VOICE_COMMUNICATION,
+                audioSource,
                 SAMPLE_RATE,
                 AudioFormat.CHANNEL_IN_MONO,
                 AudioFormat.ENCODING_PCM_16BIT,

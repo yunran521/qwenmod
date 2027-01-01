@@ -44,7 +44,8 @@ private const val SESSION_FINISH_TIMEOUT_MS = 10_000L
 class DashScopeASRController(
     private val context: Context,
     private val httpClient: OkHttpClient,
-    private val provider: ASRProviderSetting.DashScope
+    private val provider: ASRProviderSetting.DashScope,
+    private val audioSource: Int = MediaRecorder.AudioSource.VOICE_COMMUNICATION,
 ) : ASRController {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
@@ -216,7 +217,7 @@ class DashScopeASRController(
                 .coerceAtLeast(4096)
 
             val recorder = AudioRecord(
-                MediaRecorder.AudioSource.VOICE_COMMUNICATION,
+                audioSource,
                 provider.sampleRate,
                 AudioFormat.CHANNEL_IN_MONO,
                 AudioFormat.ENCODING_PCM_16BIT,

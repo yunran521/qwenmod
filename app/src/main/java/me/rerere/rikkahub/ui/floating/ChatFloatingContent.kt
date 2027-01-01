@@ -1,5 +1,6 @@
 package me.rerere.rikkahub.ui.floating
 
+import android.os.SystemClock
 import android.view.inputmethod.InputMethodManager
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.LinearEasing
@@ -8,7 +9,6 @@ import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxScope
@@ -64,6 +64,8 @@ import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
@@ -104,6 +106,7 @@ import kotlin.uuid.Uuid
 private val MorphSpring = spring<Float>(dampingRatio = 0.6f, stiffness = 200f, visibilityThreshold = 0.1f)
 private const val MORPH_INTERVAL_MILLIS = 650L
 private const val SPIN_DURATION_MILLIS = 4666
+private const val BUBBLE_LONG_PRESS_TIMEOUT_MILLIS = 400L
 
 /** 悬浮窗展示的会话状态 */
 data class FloatingChatUiState(
@@ -130,7 +133,16 @@ data class FloatingChatUiState(
 
 /** 收起时的小图标：应用 logo，生成中轮廓不停变形，结束后在角上标出结果 */
 @Composable
-fun ChatFloatingBubble(state: FloatingChatUiState, onClick: () -> Unit) {
+internal fun ChatFloatingBubble(
+    state: FloatingChatUiState,
+    onClick: () -> Unit,
+    onPointerDown: (Float, Float) -> Unit = { _, _ -> },
+    onPointerMove: (Float, Float) -> Unit = { _, _ -> },
+    onPointerUp: () -> Boolean = { false },
+    onPointerCancel: () -> Unit = {},
+    onDragStart: () -> Unit = {},
+    onLongPress: () -> Unit = {},
+) {
     val colors = MaterialTheme.colorScheme
     val logoLayers = rememberAppLogoLayers()
     val shapePosition = remember { Animatable(0f) }
@@ -161,14 +173,81 @@ fun ChatFloatingBubble(state: FloatingChatUiState, onClick: () -> Unit) {
     val logoShape = logoMorphShape(shapePosition.value, extraRotation = spin.value)
 
     // 不用 Surface：它会吃掉触摸事件，拖动交给 FloatingX 处理
-    Box(modifier = Modifier.padding(6.dp)) {
+    Box(
+        modifier = Modifier
+            .padding(6.dp)
+            .pointerInput(onClick, onPointerDown, onPointerUp, onPointerCancel, onLongPress) {
+                var active = false
+                try {
+                    awaitPointerEventScope {
+                        var dragStarted = false
+                        var longPressTriggered = false
+                        var downX = 0f
+                        var downY = 0f
+                        var downAt = 0L
+                        while (true) {
+                            val event = awaitPointerEvent(PointerEventPass.Initial)
+                            val change = event.changes.singleOrNull()
+                            // A second pointer or a consumed cancellation ends this hold. Wait for
+                            // a fresh down instead of arming again on the remaining finger's move.
+                            if (change == null || change.isConsumed) {
+                                if (active) onPointerCancel()
+                                active = false
+                                continue
+                            }
+                            when {
+                                !active && change.pressed && !change.previousPressed -> {
+                                    active = true
+                                    dragStarted = false
+                                    longPressTriggered = false
+                                    downX = change.position.x
+                                    downY = change.position.y
+                                    downAt = SystemClock.uptimeMillis()
+                                    onPointerDown(change.position.x, change.position.y)
+                                    change.consume()
+                                }
+                                active && change.pressed -> {
+                                    onPointerMove(change.position.x, change.position.y)
+                                    val moved = kotlin.math.abs(change.position.x - downX) > viewConfiguration.touchSlop ||
+                                        kotlin.math.abs(change.position.y - downY) > viewConfiguration.touchSlop
+                                    if (!dragStarted && moved) {
+                                        dragStarted = true
+                                        onDragStart()
+                                    }
+                                    if (!dragStarted && !longPressTriggered &&
+                                        SystemClock.uptimeMillis() - downAt >= BUBBLE_LONG_PRESS_TIMEOUT_MILLIS
+                                    ) {
+                                        longPressTriggered = true
+                                        onLongPress()
+                                    }
+                                    change.consume()
+                                }
+                                active && !change.pressed -> {
+                                    if (!dragStarted && !longPressTriggered &&
+                                        SystemClock.uptimeMillis() - downAt >= BUBBLE_LONG_PRESS_TIMEOUT_MILLIS
+                                    ) {
+                                        longPressTriggered = true
+                                        onLongPress()
+                                    }
+                                    active = false
+                                    val isTap = onPointerUp()
+                                    if (isTap) onClick()
+                                    change.consume()
+                                }
+                            }
+                        }
+                    }
+                } finally {
+                    if (active) onPointerCancel()
+                }
+            },
+    ) {
         Box(
             modifier = Modifier
                 .size(52.dp)
                 // 不能用 elevation 阴影：轮廓是凹多边形，每帧都要重新三角剖分，变形时会把 RenderThread 卡住几十秒
                 .morphingDropShadow(logoShape, BubbleShadow)
                 .clip(logoShape)
-                .clickable(onClick = onClick)
                 .drawAppLogo(logoLayers)
         )
         when {
@@ -176,6 +255,36 @@ fun ChatFloatingBubble(state: FloatingChatUiState, onClick: () -> Unit) {
             state.error != null -> StatusBadge(HugeIcons.Alert01, colors.error, colors.onError)
             state.pendingTools.isNotEmpty() -> StatusBadge(HugeIcons.Wrench01, colors.error, colors.onError)
             state.hasReply -> StatusBadge(HugeIcons.Tick01, colors.primary, colors.onPrimary)
+        }
+    }
+}
+
+@Composable
+internal fun ChatFloatingInteraction(
+    interaction: FloatingBallInteractionState,
+    onCancelConfirmation: () -> Unit,
+    onRerecord: () -> Unit,
+) {
+    Surface(
+        modifier = Modifier.widthIn(min = 180.dp, max = 280.dp),
+        shape = RoundedCornerShape(16.dp),
+        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+        shadowElevation = 4.dp,
+    ) {
+        Column(modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp)) {
+            val text = interaction.finalText.ifBlank { interaction.transcript }
+            if (text.isNotBlank()) Text(text = text, maxLines = 4, overflow = TextOverflow.Ellipsis)
+            interaction.message?.let { Text(it, style = MaterialTheme.typography.labelSmall) }
+            if (interaction.phase == FloatingBallPhase.CONFIRMING) {
+                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    TextButton(onClick = onCancelConfirmation) {
+                        Text(stringResource(R.string.floating_ball_cancel))
+                    }
+                    TextButton(onClick = onRerecord) {
+                        Text(stringResource(R.string.floating_ball_rerecord))
+                    }
+                }
+            }
         }
     }
 }

@@ -405,15 +405,23 @@ internal fun ConversationSession.launchToolApproval(
     setJob(job, cancelPrevious = false, message = owner, hideFromFloatingOverlay = hideFromFloatingOverlay)
 }
 
+internal fun ConversationSession.activeFloatingJob(): Job? = backgroundTrackableJob.value?.takeIf { it.isActive }
+
 /**
  * Overlay follow-ups always belong to a new turn. In particular, even "resume" is content.
  * MOD r18: 仍走统一准入：生成中纯文本转为插话，其余明确排队并记录原因。
  */
-internal fun ConversationSession.enqueueFloatingMessage(content: List<UIMessagePart>) {
-    when (val admission = decideInputAdmission(content, answer = true, phase = inputPhase())) {
-        is InputAdmissionDecision.Steer -> inbox.enqueueSteer(admission.text, admission.timing)
-        is InputAdmissionDecision.Queue -> inbox.enqueue(content, answer = true, queueHint = admission.hint)
-        is InputAdmissionDecision.Reject -> Unit
+internal fun ConversationSession.enqueueFloatingMessage(content: List<UIMessagePart>): InputAdmissionDecision {
+    return when (val admission = decideInputAdmission(content, answer = true, phase = inputPhase())) {
+        is InputAdmissionDecision.Steer -> {
+            inbox.enqueueSteer(admission.text, admission.timing)
+            admission
+        }
+        is InputAdmissionDecision.Queue -> {
+            inbox.enqueue(content, answer = true, queueHint = admission.hint)
+            admission
+        }
+        is InputAdmissionDecision.Reject -> admission
     }
 }
 
@@ -858,27 +866,44 @@ class ChatService(
         dispatchInbox(conversationId)
     }
 
-    fun enqueueFloatingMessage(conversationId: Uuid, content: List<UIMessagePart>) {
-        if (content.isEmptyInputMessage()) return
-        val session = sessionManager.getOrCreate(conversationId)
+    internal fun activeFloatingJob(conversationId: Uuid): Job? = sessionManager.get(conversationId)?.activeFloatingJob()
+
+    fun enqueueFloatingMessage(
+        conversationId: Uuid,
+        content: List<UIMessagePart>,
+        expectedJob: Job? = null,
+    ): InputAdmissionDecision? {
+        if (content.isEmptyInputMessage()) return InputAdmissionDecision.Reject(AdmissionRejectReason.EMPTY)
+        val session = if (expectedJob == null) {
+            sessionManager.getOrCreate(conversationId)
+        } else {
+            sessionManager.get(conversationId) ?: return null
+        }
         synchronized(session) {
+            // setJob and completion use this same lock. A voice interruption may never start a new turn.
+            if (expectedJob != null && session.activeFloatingJob() !== expectedJob) return null
             val phase = session.inputPhase()
-            when (val admission = decideInputAdmission(content, answer = true, phase)) {
-                is InputAdmissionDecision.Reject -> return
+            return when (val admission = decideInputAdmission(content, answer = true, phase)) {
+                is InputAdmissionDecision.Reject -> admission
                 is InputAdmissionDecision.Steer -> {
                     if (phase == InputPhase.AwaitingApproval) {
                         acceptApprovalSteerLocked(session, admission)
                     } else {
                         session.inbox.enqueueSteer(admission.text, admission.timing)
                     }
+                    admission
                 }
                 is InputAdmissionDecision.Queue -> {
                     session.inbox.enqueue(content, answer = true, queueHint = admission.hint)
                     dispatchInbox(conversationId)
+                    admission
                 }
             }
         }
     }
+
+    suspend fun saveFloatingDraft(conversationId: Uuid, text: String): Boolean =
+        draftStore.appendFloatingText(conversationId, text)
 
     fun sendMessage(conversationId: Uuid, content: List<UIMessagePart>, answer: Boolean = true) {
         sendMessageWithAdmission(conversationId, content, answer)

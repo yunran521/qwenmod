@@ -56,6 +56,7 @@ class ForegroundNotificationTest {
         // The plain JVM android.jar cannot dispatch NotificationManager binder calls.
         val services = mapOf(
             "ChatGenerationForegroundService" to "ChatLiveUpdate",
+            "FloatingBallRecordingForegroundService" to "ChatLiveUpdate",
             "BackgroundShellForegroundService" to "ChatLiveUpdate",
             "MediaCreationForegroundService" to "MediaCreation",
             "MemoryDreamForegroundService" to "MemoryDream",
@@ -66,7 +67,9 @@ class ForegroundNotificationTest {
             assertTrue(service, "ForegroundChannel.$channel.notificationBuilder(this)" in source)
             assertFalse(service, "NotificationCompat.Builder(" in source)
         }
-        val builder = sources.resolve("service/ForegroundChannel.kt").readText().substringAfter("fun notificationBuilder")
+        val builder = sources.resolve(
+            "service/ForegroundChannel.kt"
+        ).readText().substringAfter("fun notificationBuilder")
         val register = builder.indexOf(".createNotificationChannel(")
         assertTrue(register >= 0 && register < builder.indexOf("NotificationCompat.Builder(context, id)"))
         assertTrue(".setSmallIcon(R.drawable.ic_stat_rikkahub)" in builder)
