@@ -1,10 +1,22 @@
 package me.rerere.rikkahub.ui.hooks
 
 import androidx.compose.foundation.text.input.setTextAndPlaceCursorAtEnd
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
+import me.rerere.ai.ui.MessageQuote
+import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkahub.data.model.ChatDraft
+import me.rerere.rikkahub.data.model.Conversation
+import me.rerere.rikkahub.data.model.toMessageNode
+import me.rerere.rikkahub.service.AdmissionRejectReason
+import me.rerere.rikkahub.service.ConversationInbox
+import me.rerere.rikkahub.service.InputAdmissionDecision
+import me.rerere.rikkahub.service.InputPhase
+import me.rerere.rikkahub.service.admitChatInput
+import me.rerere.rikkahub.service.nextMessage
 import me.rerere.rikkahub.utils.JsonInstant
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -104,6 +116,116 @@ class ChatInputStateTest {
         assertFalse(restoredAttachments.shouldDeleteFileOnRemove(image))
         assertTrue(restoredAttachments.shouldDeleteFileOnRemove(added))
         assertEquals(setOf(added.url), draft.ownedFileUrls())
+    }
+
+    @Test
+    fun `quote draft round trips through json`() {
+        val quote = MessageQuote(Uuid.random(), paragraphIndex = 0, quotedText = "quoted")
+        val state = ChatInputState().apply {
+            setMessageText("follow up")
+            updateQuote(quote)
+        }
+
+        val restored = ChatInputState().apply {
+            restoreDraft(JsonInstant.decodeFromString<ChatDraft>(JsonInstant.encodeToString(state.toDraft())))
+        }
+
+        assertEquals(quote, restored.quote)
+        assertEquals("follow up", restored.textContent.text.toString())
+    }
+
+    @Test
+    fun `quote-only draft is non-empty and survives restore`() {
+        val quote = MessageQuote(Uuid.random(), paragraphIndex = 1, quotedText = "quoted only")
+        val state = ChatInputState().apply { updateQuote(quote) }
+
+        assertFalse(state.isEmpty())
+        assertFalse(state.toDraft().isEmpty())
+
+        val restored = ChatInputState().apply {
+            restoreDraft(JsonInstant.decodeFromString<ChatDraft>(JsonInstant.encodeToString(state.toDraft())))
+        }
+        assertEquals(quote, restored.quote)
+        assertFalse(restored.isEmpty())
+    }
+
+    @Test
+    fun `a quote pushed outside the window warns and keeps the draft until a retry succeeds`() = runBlocking {
+        val source = UIMessage.assistant("source")
+        val conversation = Conversation(assistantId = Uuid.random(), messageNodes = listOf(source.toMessageNode()))
+        val state = ChatInputState().apply { updateQuote(MessageQuote(source.id, quotedText = "source")) }
+        val before = state.toDraft()
+        var warnings = 0
+        state.submit(onRejected = { warnings++ }) { parts, id, quote ->
+            assertNull(id)
+            val decision = conversation.admitChatInput(parts, true, InputPhase.Idle, quote, limit = 1)
+            assertEquals(InputAdmissionDecision.Reject(AdmissionRejectReason.QUOTE_UNAVAILABLE), decision)
+            decision !is InputAdmissionDecision.Reject
+        }
+        assertEquals(1, warnings)
+        assertEquals(before, state.toDraft())
+
+        val inbox = ConversationInbox()
+        state.submit(onRejected = { warnings++ }) { parts, _, quote ->
+            val decision = conversation.admitChatInput(parts, true, InputPhase.Idle, quote, limit = 2)
+            decision is InputAdmissionDecision.Queue && inbox.enqueue(parts, quote = quote) != null
+        }
+        assertEquals(1, warnings)
+        assertTrue(state.toDraft().isEmpty())
+        assertEquals(before.quote, inbox.nextMessage()!!.quote)
+    }
+
+    @Test
+    fun `rejected edit keeps a quote-only draft and late acceptance does not clear new input`() = runBlocking {
+        val state = editing(emptyList())
+        state.updateQuote(MessageQuote(Uuid.random(), quotedText = "source"))
+        val before = state.toDraft()
+        var warnings = 0
+        state.submit(onRejected = { warnings++ }) { parts, id, quote ->
+            assertEquals(before.editingMessageId, id)
+            assertEquals(before.quote, quote)
+            assertTrue(parts.isEmpty())
+            false
+        }
+        assertEquals(1, warnings)
+        assertEquals(before, state.toDraft())
+        state.submit(onRejected = { warnings++ }) { _, _, _ ->
+            state.setMessageText("new input")
+            true
+        }
+        assertEquals("new input", state.toDraft().text)
+        assertEquals(1, warnings)
+    }
+
+    @Test
+    fun cancelledQuoteEditCanBeRetriedWithTheSameSnapshot() = runBlocking {
+        val state = editing(emptyList())
+        state.updateQuote(MessageQuote(Uuid.random(), quotedText = "saved source"))
+        val before = state.toDraft()
+        val cancellation = CancellationException("cancel edit")
+        val failure = runCatching {
+            state.submit(onRejected = { error("unexpected rejection") }) { _, _, _ -> throw cancellation }
+        }.exceptionOrNull()
+        assertEquals(cancellation, failure)
+        assertEquals(before, state.toDraft())
+
+        state.submit(onRejected = { error("unexpected rejection") }) { parts, id, quote ->
+            assertTrue(parts.isEmpty())
+            assertEquals(before.editingMessageId, id)
+            assertEquals(before.quote, quote)
+            true
+        }
+        assertTrue(state.toDraft().isEmpty())
+    }
+
+    @Test
+    fun `blank quote does not enable sending or persist a draft`() {
+        val state = ChatInputState().apply {
+            updateQuote(MessageQuote(Uuid.random(), quotedText = "   "))
+        }
+
+        assertTrue(state.isEmpty())
+        assertTrue(state.toDraft().isEmpty())
     }
 
     @Test

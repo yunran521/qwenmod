@@ -180,6 +180,9 @@ function getQuickJumpPreview(
     return truncatePreviewText(textPreview.replace(/\s+/g, " "));
   }
 
+  const quotedText = message.quote?.quotedText.trim();
+  if (quotedText) return truncatePreviewText(quotedText.replace(/\s+/g, " "));
+
   const fallbackPart = message.parts.find(Boolean);
   if (!fallbackPart) return t("conversations.preview.empty_message");
 
@@ -261,7 +264,7 @@ function toEditDraft(message: MessageDto): EditDraft | null {
     ];
   });
 
-  if (text.trim().length === 0 && attachments.length === 0) {
+  if (text.trim().length === 0 && attachments.length === 0 && !message.quote?.quotedText.trim()) {
     return null;
   }
 
@@ -519,8 +522,8 @@ function ConversationSearchHost({ onSelect }: { onSelect: (id: string) => void }
   return <ConversationSearchDialog onSelect={handleSelect} />;
 }
 
-function formatQueuedPartsPreview(
-  parts: UIMessagePart[],
+function formatQueuePreview(
+  { parts, quote }: Pick<MessageDto, "parts" | "quote">,
   t: (key: string, options?: Record<string, unknown>) => string,
 ): string {
   const text = parts
@@ -538,7 +541,7 @@ function formatQueuedPartsPreview(
   if (attachmentCount > 0) {
     return t("conversations.queue.attachment_count", { count: attachmentCount });
   }
-  return t("conversations.queue.empty_message");
+  return quote?.quotedText.trim() ? "" : t("conversations.queue.empty_message");
 }
 
 function canonicalizeJson(value: unknown): string {
@@ -571,6 +574,11 @@ function getMessageText(parts: UIMessagePart[]): string {
 interface QueueRemovedItem {
   parts?: UIMessagePart[];
   steerText?: string;
+}
+
+function QueueQuote({ text }: { text?: string }) {
+  if (!text?.trim()) return null;
+  return <blockquote className="truncate border-s-2 ps-2 text-muted-foreground">{text}</blockquote>;
 }
 
 const ConversationQueuePanel = React.memo(
@@ -644,6 +652,7 @@ const ConversationQueuePanel = React.memo(
                   className="flex items-center gap-1.5 rounded-lg bg-background/70 px-2 py-1"
                 >
                   <div className="min-w-0 flex-1">
+                    <QueueQuote text={steer.quote?.quotedText} />
                     <div className="truncate">{t("conversations.queue.steer", { text: steer.text })}</div>
                     <div className="text-[11px] text-primary">
                       {t(getSteerTimingLabelKey(steer.timing))}
@@ -672,8 +681,12 @@ const ConversationQueuePanel = React.memo(
                   className="flex items-center gap-1.5 rounded-lg bg-background/70 px-2 py-1"
                 >
                   <div className="min-w-0 flex-1">
-                    <div className="truncate">
-                      {`${index + 1}. ${formatQueuedPartsPreview(message.parts, t)}`}
+                    <div className="flex gap-1">
+                      <span>{index + 1}.</span>
+                      <div className="min-w-0">
+                        <QueueQuote text={message.quote?.quotedText} />
+                        <div className="truncate">{formatQueuePreview(message, t)}</div>
+                      </div>
                     </div>
                     <div className="text-[11px] text-muted-foreground">
                       {message.queueHint === "NONE"

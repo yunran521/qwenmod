@@ -28,7 +28,9 @@ import me.rerere.ai.provider.TextGenerationResult
 import me.rerere.ai.ui.StreamChunk
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
+import me.rerere.ai.ui.isEmptyInputMessage
 import me.rerere.ai.ui.limitContext
+import me.rerere.ai.ui.withQuoteAnchor
 import me.rerere.rikkahub.R
 import me.rerere.rikkahub.assistant.AssistantStageLatencyLogger
 import me.rerere.rikkahub.data.ai.prompts.buildMemoryPrompt
@@ -637,7 +639,19 @@ internal suspend fun prepareChatMessages(
     }
     val projected = buildList {
         add(UIMessage.system(prompt = system).copy(isSynthetic = true))
-        addAll(ContextOffloadPolicy.apply(messages.limitContext(limit)).withContinuationHint())
+        val visibleMessages = ContextOffloadPolicy.apply(messages.limitContext(limit)).withContinuationHint()
+        val sources = visibleMessages.filter { it.role == MessageRole.ASSISTANT }.mapTo(hashSetOf()) { it.id }
+        for (message in visibleMessages) {
+            val quote = message.quote
+            when {
+                quote == null -> add(message)
+                !quote.isEmpty && quote.sourceMessageId in sources -> add(message.withQuoteAnchor())
+                // Retain stale snapshots in history, but never create a timestamp-only request.
+                message.role != MessageRole.USER || !message.parts.isEmptyInputMessage() -> add(
+                    message.copy(quote = null)
+                )
+            }
+        }
     }
     // After reminders, injections and templates, before notices become synthetic user turns.
     val transformed = transform(projected)

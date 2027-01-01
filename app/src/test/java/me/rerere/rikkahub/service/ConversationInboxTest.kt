@@ -2,6 +2,7 @@ package me.rerere.rikkahub.service
 
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.runBlocking
+import me.rerere.ai.ui.MessageQuote
 import me.rerere.ai.ui.UIMessagePart
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -19,6 +20,33 @@ class ConversationInboxTest {
     private fun text(value: String) = listOf(UIMessagePart.Text(value))
 
     private fun notice(name: String) = UIMessagePart.Notice(title = name, text = "<notice>$name</notice>")
+
+    @Test
+    fun `quote-only queue item preserves snapshot and can be edited without a body`() {
+        val quote = MessageQuote(Uuid.random(), paragraphIndex = 2, quotedText = "saved source")
+        val queue = ConversationInbox()
+
+        val id = queue.enqueue(emptyList(), quote = quote)
+        assertEquals(quote, queue.state.value.messages.single().quote)
+        assertEquals(id, queue.state.value.messages.single().id)
+
+        queue.beginEdit(id!!)
+        assertEquals(id, queue.finishEdit(id, emptyList())!!.id)
+        assertEquals(quote, queue.state.value.messages.single().quote)
+    }
+
+    @Test
+    fun cancellingAnEditKeepsTheQuoteAndAnswerFlagUntilWithdrawal() {
+        val quote = MessageQuote(Uuid.random(), quotedText = "saved source")
+        val queue = ConversationInbox()
+        val id = queue.enqueue(emptyList(), answer = false, quote = quote)!!
+        val original = queue.state.value.messages.single()
+        queue.beginEdit(id)
+        assertNull(queue.nextMessage())
+        queue.finishEdit(id, null)
+        assertEquals(original, queue.removeMessage(id))
+        assertNull(queue.nextMessage())
+    }
 
     @Test
     fun `editing a voice message preserves its reply observer and queue position`() {

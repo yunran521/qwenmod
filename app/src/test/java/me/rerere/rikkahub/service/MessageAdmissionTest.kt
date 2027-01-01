@@ -1,10 +1,15 @@
 package me.rerere.rikkahub.service
 
+import me.rerere.ai.ui.MessageQuote
+import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
+import me.rerere.rikkahub.data.model.Conversation
+import me.rerere.rikkahub.data.model.toMessageNode
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import kotlin.uuid.Uuid
 
 class MessageAdmissionTest {
     private val plainText = listOf(UIMessagePart.Text("换个方向"))
@@ -129,6 +134,56 @@ class MessageAdmissionTest {
             InputAdmissionDecision.Queue(QueueHint.NONE),
             decideInputAdmission(plainText, answer = true, phase = InputPhase.Idle),
         )
+    }
+
+    @Test
+    fun `a valid quote admits an otherwise empty turn`() {
+        val quote = MessageQuote(Uuid.random(), quotedText = "quoted source")
+
+        assertEquals(
+            InputAdmissionDecision.Queue(QueueHint.NONE),
+            decideInputAdmission(emptyList(), answer = true, phase = InputPhase.Idle, quote = quote),
+        )
+        assertEquals(
+            InputAdmissionDecision.Queue(QueueHint.ANSWER_FALSE),
+            decideInputAdmission(emptyList(), answer = false, phase = InputPhase.Idle, quote = quote),
+        )
+        assertEquals(
+            InputAdmissionDecision.Reject(AdmissionRejectReason.EMPTY),
+            decideInputAdmission(emptyList(), answer = true, phase = InputPhase.Idle),
+        )
+    }
+
+    @Test
+    fun `active steers anchor only current sources and keep raw content on fallback`() {
+        val source = UIMessage.assistant("answer")
+        val quote = MessageQuote(source.id, paragraphIndex = 0, quotedText = "answer")
+        val conversation = Conversation(assistantId = Uuid.random(), messageNodes = listOf(source.toMessageNode()))
+        for (phase in listOf(InputPhase.Streaming, InputPhase.ToolExecuting, InputPhase.AwaitingApproval)) {
+            val decision = conversation.admitChatInput(plainText, true, phase, quote, 0) as InputAdmissionDecision.Steer
+            val inbox = ConversationInbox()
+            inbox.enqueueSteer(decision.text, decision.timing, decision.quote)
+            assertTrue(inbox.takeSteers().single().text.endsWith(quote.anchorText(plainText.single().text)))
+            inbox.enqueueSteer(decision.text, decision.timing, decision.quote)
+            assertEquals(1, inbox.promoteSteersToQueue())
+            val promoted = inbox.nextMessage()!!
+            assertEquals(quote, promoted.quote)
+            assertEquals(plainText, promoted.parts)
+            val stale = quote.copy(sourceMessageId = Uuid.random())
+            assertEquals(decision.copy(quote = null), conversation.admitChatInput(plainText, true, phase, stale, 0))
+        }
+    }
+
+    @Test
+    fun `quote-only turns stay queued while a generation is active`() {
+        val quote = MessageQuote(Uuid.random(), quotedText = "quoted source")
+
+        for (phase in listOf(InputPhase.Streaming, InputPhase.ToolExecuting, InputPhase.AwaitingApproval)) {
+            assertEquals(
+                InputAdmissionDecision.Queue(QueueHint.ATTACHMENT_NOT_STEERABLE),
+                decideInputAdmission(emptyList(), answer = true, phase = phase, quote = quote),
+            )
+        }
     }
 
     @Test

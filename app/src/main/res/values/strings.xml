@@ -635,6 +635,12 @@
   <string name="search_picker_select_provider">Select search provider</string>
   <string name="search_picker_turn_off">Turn off search</string>
   <string name="select_and_copy">Select and Copy</string>
+  <string name="chat_quote_reply">Replying to this message</string>
+  <string name="chat_quote_action">Quote and ask</string>
+  <string name="chat_quote_unavailable_context">This message is outside the current model context</string>
+  <string name="chat_quote_source_missing">Original message is no longer available; the saved quote is kept</string>
+  <string name="chat_quote_send_failed">Unable to send this quote. Enter a message or choose another quote.</string>
+  <string name="chat_quote_label">Quoted reply</string>
   <string name="send">Send</string>
   <string name="setting_asr_configure_api_key">API Key</string>
   <string name="setting_asr_configure_dashscope_api_key_desc">DashScope API key</string>

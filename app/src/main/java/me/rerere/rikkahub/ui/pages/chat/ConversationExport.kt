@@ -101,6 +101,7 @@ import me.rerere.rikkahub.data.datastore.Settings
 import me.rerere.rikkahub.data.datastore.findModelById
 import me.rerere.rikkahub.data.model.Conversation
 import me.rerere.rikkahub.ui.components.message.MessagePartBlock
+import me.rerere.rikkahub.ui.components.message.MessageQuoteBlock
 import me.rerere.rikkahub.ui.components.message.ThinkingStep
 import me.rerere.rikkahub.ui.components.message.ChatMessageServerToolStep
 import me.rerere.rikkahub.ui.components.message.groupMessageParts
@@ -404,6 +405,11 @@ private fun buildMarkdownExport(
     }.forEach { message ->
         val role = if (message.role == MessageRole.USER) "**User**" else "**Assistant**"
         append("$role · *${message.createdAt.toJavaLocalDateTime().toLocalString()}*:\n\n")
+        message.quote?.let { quote ->
+            append("> Quoted reply:\n")
+            quote.truncatedText().lineSequence().forEach { line -> append("> $line\n") }
+            appendLine()
+        }
         message.parts.forEach { part ->
             when (part) {
                 is UIMessagePart.Text -> {
@@ -657,7 +663,7 @@ private fun ExportedChatMessage(
             it is UIMessagePart.Notice || (!options.includeReasoning && it is UIMessagePart.Reasoning)
         }
     }
-    if (parts.isEmptyUIMessage() && noticeCards.isEmpty()) return
+    if (parts.isEmptyUIMessage() && noticeCards.isEmpty() && message.quote?.isEmpty != false) return
     val context = LocalContext.current
     val settings = LocalSettings.current
     val model = message.modelId?.let { settings.findModelById(it) } ?: message.snapshotModel()
@@ -686,6 +692,7 @@ private fun ExportedChatMessage(
             verticalArrangement = Arrangement.spacedBy(8.dp),
             horizontalAlignment = if (message.role == MessageRole.USER) Alignment.End else Alignment.Start
         ) {
+            message.quote?.let { MessageQuoteBlock(it) }
             noticeCards.forEach { card ->
                 RikkaCardView(card = card, actionsEnabled = false)
             }

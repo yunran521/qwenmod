@@ -6,6 +6,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import me.rerere.ai.ui.MessageQuote
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkahub.data.model.ChatDraft
 import kotlin.uuid.Uuid
@@ -14,6 +15,7 @@ class ChatInputState {
     val textContent = TextFieldState()
     var messageContent by mutableStateOf(listOf<UIMessagePart>())
     var editingMessage by mutableStateOf<Uuid?>(null)
+    var quote by mutableStateOf<MessageQuote?>(null)
 
     /** 编辑中的消息允许改思考内容时不为 null，见 [setContents] */
     var editingReasoning by mutableStateOf<TextFieldState?>(null)
@@ -26,6 +28,27 @@ class ChatInputState {
         private set
 
     fun isImporting() = pendingImports > 0
+
+    private var submitting = false
+
+    /** An edit can suspend while loading or saving. Never clear a newer draft on completion. */
+    internal suspend fun submit(
+        onRejected: () -> Unit,
+        accept: suspend (List<UIMessagePart>, Uuid?, MessageQuote?) -> Boolean,
+    ) {
+        if (submitting) return
+        submitting = true
+        try {
+            val draft = toDraft()
+            if (!accept(getContents(), draft.editingMessageId, draft.quote)) {
+                onRejected()
+            } else if (toDraft() == draft) {
+                clearInput()
+            }
+        } finally {
+            submitting = false
+        }
+    }
 
     /** 在 [block] 执行期间计入 [pendingImports]，不论成功、失败还是取消都会复位 */
     suspend fun <T> trackImport(block: suspend () -> T): T {
@@ -44,6 +67,7 @@ class ChatInputState {
         editingReasoning = null
         editingParts = null
         editingAttachmentUrls = emptySet()
+        quote = null
     }
 
     fun isEditing() = editingMessage != null
@@ -64,6 +88,7 @@ class ChatInputState {
         editingMessageId = editingMessage,
         editingParts = editingParts.takeIf { editingMessage != null },
         editingReasoning = editingReasoning?.text?.toString(),
+        quote = quote,
     )
 
     fun restoreDraft(draft: ChatDraft) {
@@ -73,10 +98,15 @@ class ChatInputState {
         editingParts = draft.editingParts
         editingAttachmentUrls = draft.editingParts.orEmpty().mapNotNull { it.attachmentUrlOrNull() }.toSet()
         editingReasoning = draft.editingReasoning?.let { TextFieldState(it) }
+        quote = draft.quote
     }
 
     fun setMessageText(text: String) {
         textContent.setTextAndPlaceCursorAtEnd(text)
+    }
+
+    fun updateQuote(value: MessageQuote?) {
+        quote = value
     }
 
     // 追加到已有文本之后；已有内容且不以换行结尾时自动补一个换行
@@ -157,7 +187,7 @@ class ChatInputState {
     }
 
     fun isEmpty(): Boolean {
-        return textContent.text.isBlank() && messageContent.isEmpty()
+        return textContent.text.isBlank() && messageContent.isEmpty() && quote?.isEmpty != false
     }
 
     /**

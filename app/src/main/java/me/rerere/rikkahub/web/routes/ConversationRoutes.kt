@@ -317,7 +317,12 @@ fun Route.conversationRoutes(
 
             chatService.ensureConversationLoaded(uuid)
             if (folderId != null) chatService.updateDraftConversationFolder(uuid, folderId)
-            val admission = chatService.sendMessageWithAdmission(uuid, request.parts, answer = true)
+            val admission = chatService.sendMessageWithAdmission(
+                conversationId = uuid,
+                content = request.parts,
+                answer = true,
+                quote = request.quote,
+            )
             val response = when (admission) {
                 is InputAdmissionDecision.Steer -> SendMessageResponse(
                     admission = "steer",
@@ -367,7 +372,14 @@ fun Route.conversationRoutes(
             // MOD r25 (F-RDATA-20)：同样拒绝托管目录之外的 file:// 附件
             request.parts.requireManagedAttachments(filesManager)
 
-            chatService.editMessage(uuid, messageId, request.parts)
+            val edited = chatService.editMessage(
+                conversationId = uuid,
+                messageId = messageId,
+                parts = request.parts,
+                quote = request.quote,
+                preserveQuote = request.preserveQuote,
+            )
+            if (!edited) throw BadRequestException("Message is missing or the edit has no content")
             call.respond(HttpStatusCode.Accepted, mapOf("status" to "accepted"))
         }
 

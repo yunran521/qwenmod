@@ -26,7 +26,6 @@ import kotlinx.coroutines.launch
 import me.rerere.ai.provider.Model
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
-import me.rerere.ai.ui.isEmptyInputMessage
 import me.rerere.rikkahub.AppScope
 import me.rerere.rikkahub.R
 import me.rerere.rikkahub.data.datastore.Settings
@@ -47,6 +46,7 @@ import me.rerere.rikkahub.service.BackgroundShellManager
 import me.rerere.rikkahub.service.BackgroundShellTask
 import me.rerere.rikkahub.service.ChatError
 import me.rerere.rikkahub.service.ChatService
+import me.rerere.rikkahub.service.InputAdmissionDecision
 import me.rerere.rikkahub.service.InputPhase
 import me.rerere.rikkahub.service.SessionActivity
 import me.rerere.rikkahub.service.isToolExecuting
@@ -352,23 +352,28 @@ class ChatVM(
             UiState.Loading,
         )
 
-    /**
-     * 处理消息发送
-     *
-     * @param content 消息内容
-     * @param answer 是否触发消息生成，如果为false，则仅添加消息到消息列表中
-     */
-    fun handleMessageSend(content: List<UIMessagePart>,answer: Boolean = true) {
-        if (content.isEmptyInputMessage()) return
-
-        chatService.sendMessage(_conversationId, content, answer)
-    }
-
-    fun handleMessageEdit(parts: List<UIMessagePart>, messageId: Uuid) {
-        if (parts.isEmptyInputMessage()) return
-
+    fun submitMessage(answer: Boolean, onQueued: () -> Unit, onRejected: () -> Unit) {
         viewModelScope.launch {
-            chatService.editMessage(_conversationId, messageId, parts)
+            try {
+                inputState.submit(onRejected) { parts, editingId, quote ->
+                    if (editingId != null) {
+                        chatService.editMessage(_conversationId, editingId, parts, quote)
+                    } else {
+                        when (chatService.sendMessageWithAdmission(_conversationId, parts, answer, quote)) {
+                            is InputAdmissionDecision.Queue -> {
+                                onQueued()
+                                true
+                            }
+                            is InputAdmissionDecision.Steer -> true
+                            is InputAdmissionDecision.Reject, null -> false
+                        }
+                    }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                chatService.addError(e, _conversationId, title = context.getString(R.string.error_title_send_message))
+            }
         }
     }
 

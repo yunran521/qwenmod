@@ -3,6 +3,7 @@ package me.rerere.rikkahub.web.dto
 import kotlinx.serialization.Serializable
 import me.rerere.ai.core.ReasoningLevel
 import me.rerere.ai.core.TokenUsage
+import me.rerere.ai.ui.MessageQuote
 import me.rerere.ai.ui.ModelSnapshot
 import me.rerere.ai.ui.UIMessageAnnotation
 import me.rerere.ai.ui.UIMessage
@@ -17,6 +18,7 @@ import me.rerere.rikkahub.service.InboxState
 @Serializable
 data class SendMessageRequest(
     val parts: List<UIMessagePart>,
+    val quote: MessageQuote? = null,
     // 新会话首条消息归入的文件夹；已存在的会话忽略
     val folderId: String? = null,
 )
@@ -45,8 +47,13 @@ data class ToolApprovalRequest(
 
 @Serializable
 data class EditMessageRequest(
-    val parts: List<UIMessagePart>
-)
+    val parts: List<UIMessagePart>,
+    val quote: MessageQuote? = null,
+    /** Set this when an existing quote should be removed; omitted quote preserves it. */
+    val clearQuote: Boolean = false,
+) {
+    val preserveQuote: Boolean get() = quote == null && !clearQuote
+}
 
 @Serializable
 data class ForkConversationRequest(
@@ -233,6 +240,7 @@ data class QueuedMessageDto(
     val answer: Boolean = true,
     val queueHint: String = "NONE",
     val isEditing: Boolean = false,
+    val quote: MessageQuote? = null,
 )
 
 @Serializable
@@ -241,6 +249,7 @@ data class QueuedSteerDto(
     val text: String,
     val createdAt: Long,
     val timing: String = "NEXT_STEP",
+    val quote: MessageQuote? = null,
 )
 
 @Serializable
@@ -274,6 +283,7 @@ data class MessageDto(
     val stepCount: Int? = null,
     val translation: String? = null,
     val isContextCheckpoint: Boolean = false,
+    val quote: MessageQuote? = null,
 )
 
 @Serializable
@@ -399,6 +409,7 @@ fun InboxState.toQueueDto() = ConversationQueueDto(
             answer = message.answer,
             queueHint = message.queueHint.name,
             isEditing = message.isEditing,
+            quote = message.quote,
         )
     },
     steers = steers.map { steer ->
@@ -407,6 +418,7 @@ fun InboxState.toQueueDto() = ConversationQueueDto(
             text = steer.text,
             createdAt = steer.createdAt,
             timing = steer.timing.name,
+            quote = steer.quote,
         )
     },
     paused = paused,
@@ -465,4 +477,5 @@ fun UIMessage.toDto() = MessageDto(
     stepCount = stepCount,
     translation = translation,
     isContextCheckpoint = isContextCheckpoint,
+    quote = quote,
 )

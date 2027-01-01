@@ -1,7 +1,9 @@
 package me.rerere.rikkahub.ui.components.message
 
+import me.rerere.ai.ui.MessageQuote
 import org.junit.Assert.assertEquals
 import org.junit.Test
+import kotlin.uuid.Uuid
 
 class MarkdownParagraphsTest {
     @Test
@@ -48,5 +50,62 @@ class MarkdownParagraphsTest {
     @Test
     fun `blank text yields nothing`() {
         assertEquals(emptyList<String>(), splitMarkdownParagraphs("\n \n"))
+    }
+
+    @Test
+    fun `paragraph snapshots retain stable indexes and text`() {
+        val text = "first\n\nsecond\n\nthird"
+        assertEquals(
+            listOf(
+                MarkdownParagraphSnapshot(0, "first"),
+                MarkdownParagraphSnapshot(1, "second"),
+                MarkdownParagraphSnapshot(2, "third"),
+            ),
+            markdownParagraphSnapshots(text),
+        )
+        assertEquals(markdownParagraphSnapshots(text), markdownParagraphSnapshots(text))
+    }
+
+    @Test
+    fun `assistant bubble snapshots retain source part and paragraph indexes`() {
+        val snapshots = assistantBubbleParagraphSnapshots(
+            sourcePartIndex = 3,
+            processedContent = "first\n\nsecond",
+            splitByParagraph = true,
+        )
+
+        assertEquals(
+            listOf(
+                MarkdownParagraphSnapshot(index = 0, text = "first", sourcePartIndex = 3),
+                MarkdownParagraphSnapshot(index = 1, text = "second", sourcePartIndex = 3),
+            ),
+            snapshots,
+        )
+        assertEquals(snapshots, assistantBubbleParagraphSnapshots(3, "first\n\nsecond", true))
+    }
+
+    @Test
+    fun `unsplit assistant bubble still has a stable source snapshot`() {
+        assertEquals(
+            listOf(MarkdownParagraphSnapshot(index = 0, text = "processed", sourcePartIndex = 2)),
+            assistantBubbleParagraphSnapshots(2, "processed", splitByParagraph = false),
+        )
+    }
+
+    @Test
+    fun `assistant bubble quote carries its stable snapshot coordinates`() {
+        val sourceMessageId = Uuid.random()
+        val snapshot = MarkdownParagraphSnapshot(index = 1, text = "second", sourcePartIndex = 4)
+
+        assertEquals(
+            MessageQuote(
+                sourceMessageId = sourceMessageId,
+                sourcePartIndex = 4,
+                paragraphIndex = 1,
+                quotedText = "second",
+                isPartial = true,
+            ),
+            assistantBubbleQuote(sourceMessageId, snapshot, isPartial = true),
+        )
     }
 }

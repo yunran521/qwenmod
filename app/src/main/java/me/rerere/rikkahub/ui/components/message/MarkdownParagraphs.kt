@@ -1,7 +1,47 @@
 package me.rerere.rikkahub.ui.components.message
 
+import me.rerere.ai.ui.MessageQuote
+import kotlin.uuid.Uuid
+
 private val ListMarkerRegex = Regex("^ {0,3}([-*+]|\\d{1,9}[.)])\\s")
 private val FenceRegex = Regex("^ {0,3}(`{3,}|~{3,})")
+
+data class MarkdownParagraphSnapshot(
+    val index: Int,
+    val text: String,
+    val sourcePartIndex: Int? = null,
+)
+
+fun markdownParagraphSnapshots(text: String, sourcePartIndex: Int? = null): List<MarkdownParagraphSnapshot> =
+    splitMarkdownParagraphs(text).mapIndexed { index, paragraph ->
+        MarkdownParagraphSnapshot(index = index, text = paragraph, sourcePartIndex = sourcePartIndex)
+    }
+
+fun assistantBubbleParagraphSnapshots(
+    sourcePartIndex: Int,
+    processedContent: String,
+    splitByParagraph: Boolean,
+): List<MarkdownParagraphSnapshot> {
+    if (!splitByParagraph) {
+        return listOf(MarkdownParagraphSnapshot(index = 0, text = processedContent, sourcePartIndex = sourcePartIndex))
+    }
+    return markdownParagraphSnapshots(processedContent, sourcePartIndex)
+        .ifEmpty {
+            listOf(MarkdownParagraphSnapshot(index = 0, text = processedContent, sourcePartIndex = sourcePartIndex))
+        }
+}
+
+fun assistantBubbleQuote(
+    sourceMessageId: Uuid,
+    snapshot: MarkdownParagraphSnapshot,
+    isPartial: Boolean,
+): MessageQuote = MessageQuote(
+    sourceMessageId = sourceMessageId,
+    sourcePartIndex = snapshot.sourcePartIndex,
+    paragraphIndex = snapshot.index,
+    quotedText = snapshot.text,
+    isPartial = isPartial,
+)
 
 /**
  * 把 Markdown 按空行拆成段落，用于把一条助手回复拆成多个气泡显示。

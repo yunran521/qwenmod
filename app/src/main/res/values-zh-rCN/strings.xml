@@ -61,6 +61,12 @@
   <string name="setting_asr_android_download_desc">允许 ML Kit 下载缺少的语音模型，可能消耗移动数据。</string>
   <string name="setting_asr_android_offline">系统识别优先离线</string>
   <string name="setting_asr_android_offline_desc">优先使用设备端识别器。系统默认语音服务仍可能联网。</string>
+  <string name="chat_quote_reply">正在回复此消息</string>
+  <string name="chat_quote_action">引用并提问</string>
+  <string name="chat_quote_unavailable_context">此消息已不在当前模型上下文中</string>
+  <string name="chat_quote_source_missing">原消息已不可用，已保留引用内容</string>
+  <string name="chat_quote_label">引用的回复</string>
+  <string name="chat_quote_send_failed">无法发送此引用，请输入消息或选择其他引用</string>
   <string name="assistant_overlay_camera">拍照</string>
   <string name="assistant_overlay_gallery">相册选图</string>
   <string name="assistant_overlay_file">上传文件</string>

@@ -628,6 +628,12 @@
   <string name="search_picker_select_provider">选择搜索服务商</string>
   <string name="search_picker_turn_off">关闭搜索</string>
   <string name="select_and_copy">选择复制</string>
+  <string name="chat_quote_reply">正在回复此消息</string>
+  <string name="chat_quote_action">引用并提问</string>
+  <string name="chat_quote_unavailable_context">此消息已不在当前模型上下文中</string>
+  <string name="chat_quote_source_missing">原消息已不可用，已保留引用内容</string>
+  <string name="chat_quote_label">引用的回复</string>
+  <string name="chat_quote_send_failed">无法发送此引用，请输入消息或选择其他引用</string>
   <string name="send">发送</string>
   <string name="setting_asr_configure_api_key">API密钥</string>
   <string name="setting_asr_configure_dashscope_api_key_desc">DashScope API密钥</string>

@@ -2,8 +2,11 @@ package me.rerere.rikkahub.data.ai.transformers
 
 import io.pebbletemplates.pebble.PebbleEngine
 import io.pebbletemplates.pebble.loader.Loader
+import io.pebbletemplates.pebble.template.PebbleTemplate
 import kotlinx.datetime.TimeZone
 import kotlinx.datetime.toInstant
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.jsonPrimitive
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkahub.data.datastore.SettingsStore
@@ -33,18 +36,28 @@ class TemplateTransformer(
                 parts = message.parts.map { part ->
                     when (part) {
                         is UIMessagePart.Text -> {
-                            val result = StringWriter()
-                            template.evaluate(
-                                result, mapOf(
-                                    "message" to part.text,
-                                    "role" to message.role.name.lowercase(),
-                                    "time" to createdAt.toLocalTime(),
-                                    "date" to createdAt.toLocalDate(),
-                                )
-                            )
-                            part.copy(
-                                text = result.toString()
-                            )
+                            part.copy(text = evaluateTemplate(
+                                template = template,
+                                text = part.text,
+                                role = message.role.name.lowercase(),
+                                createdAt = createdAt,
+                            ))
+                        }
+
+                        // A steer is represented as a Notice until the request is
+                        // expanded into a user message. Transform its text here so
+                        // quoted steers follow the same template path as normal
+                        // user messages. Other notices remain system-generated
+                        // content and retain their existing behavior.
+                        is UIMessagePart.Notice if part.metadata?.get(
+                            "steer"
+                        )?.jsonPrimitive?.contentOrNull == "true" -> {
+                            part.copy(text = evaluateTemplate(
+                                template = template,
+                                text = part.text,
+                                role = "user",
+                                createdAt = createdAt,
+                            ))
                         }
 
                         else -> part
@@ -52,6 +65,25 @@ class TemplateTransformer(
                 }
             )
         }
+    }
+
+    private fun evaluateTemplate(
+        template: PebbleTemplate,
+        text: String,
+        role: String,
+        createdAt: java.time.Instant,
+    ): String {
+        val result = StringWriter()
+        template.evaluate(
+            result,
+            mapOf(
+                "message" to text,
+                "role" to role,
+                "time" to createdAt.toLocalTime(),
+                "date" to createdAt.toLocalDate(),
+            )
+        )
+        return result.toString()
     }
 }
 

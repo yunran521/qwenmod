@@ -348,7 +348,7 @@ const ChatMessageActionsRow = React.memo(({
   const canEdit =
     Boolean(onEdit) &&
     (message.role === "USER" || message.role === "ASSISTANT") &&
-    hasEditableContent(message.parts);
+    (hasEditableContent(message.parts) || Boolean(message.quote?.quotedText.trim()));
   const actionDisabled = loading || switchingBranch || regenerating || deleting || forking;
 
   return (
@@ -635,7 +635,8 @@ export const ChatMessage = React.memo(({
   onToolApproval,
 }: ChatMessageProps) => {
   const isUser = message.role === "USER";
-  const hasMessageContent = message.parts.some(hasRenderablePart);
+  const quotedText = isUser ? message.quote?.quotedText.trim() : undefined;
+  const hasMessageContent = Boolean(quotedText) || message.parts.some(hasRenderablePart);
   const showActions = isLastMessage ? !loading : hasMessageContent;
   const citationUrlMap = React.useMemo(() => buildCitationUrlMap(message.parts), [message.parts]);
   const handleClickCitation = React.useCallback(
@@ -679,6 +680,11 @@ export const ChatMessage = React.memo(({
               isUser ? "max-w-[85%] rounded-lg bg-muted px-3.5 py-2.5" : "w-full",
             )}
           >
+            {quotedText && (
+              <blockquote className="line-clamp-3 border-s-2 border-primary/60 ps-2 text-xs whitespace-pre-wrap text-muted-foreground wrap-anywhere">
+                {quotedText}
+              </blockquote>
+            )}
             <MessageParts
               parts={message.parts}
               loading={loading}

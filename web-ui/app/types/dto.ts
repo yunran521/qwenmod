@@ -60,12 +60,21 @@ export interface ConversationListInvalidateEventDto {
   timestamp: number;
 }
 
+export interface MessageQuote {
+  sourceMessageId: string;
+  sourcePartIndex?: number | null;
+  paragraphIndex?: number | null;
+  quotedText: string;
+  isPartial?: boolean;
+}
+
 /**
  * Message DTO (for API response)
  * @see app/src/main/java/me/rerere/rikkahub/web/dto/WebDto.kt - MessageDto
  */
 export interface MessageDto {
   id: string;
+  quote?: MessageQuote | null;
   role: string;
   parts: UIMessagePart[];
   annotations?: UIMessageAnnotation[];
@@ -93,6 +102,7 @@ export interface MessageNodeDto {
 
 export interface QueuedMessageDto {
   id: string;
+  quote?: MessageQuote | null;
   parts: UIMessagePart[];
   answer: boolean;
   queueHint: string;
@@ -101,6 +111,7 @@ export interface QueuedMessageDto {
 
 export interface QueuedSteerDto {
   id: string;
+  quote?: MessageQuote | null;
   text: string;
   createdAt: number;
   timing: string;

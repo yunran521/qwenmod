@@ -251,6 +251,7 @@ private class MessageSheetAction(
     val icon: ImageVector,
     val label: String,
     val destructive: Boolean = false,
+    val enabled: Boolean = true,
     val onClick: () -> Unit,
 )
 
@@ -263,6 +264,9 @@ fun ChatMessageActionsSheet(
     onShare: () -> Unit,
     onFork: () -> Unit,
     onSelectAndCopy: () -> Unit,
+    onQuote: (() -> Unit)? = null,
+    quoteEnabled: Boolean = true,
+    quoteDisabledReason: String? = null,
     isFavorite: Boolean = false,
     onToggleFavorite: (() -> Unit)? = null,
     onWebViewPreview: () -> Unit,
@@ -277,6 +281,16 @@ fun ChatMessageActionsSheet(
             .any { it.text.isNotBlank() }
         val actions = buildList {
             add(MessageSheetAction(HugeIcons.TextSelection, stringResource(R.string.select_and_copy), onClick = onSelectAndCopy))
+            if (hasTextContent && message.role == MessageRole.ASSISTANT && onQuote != null) {
+                add(
+                    MessageSheetAction(
+                        HugeIcons.TextSelection,
+                        quoteDisabledReason ?: stringResource(R.string.chat_quote_action),
+                        enabled = quoteEnabled,
+                        onClick = onQuote,
+                    )
+                )
+            }
             if (hasTextContent) {
                 add(MessageSheetAction(HugeIcons.WebDesign01, stringResource(R.string.render_with_webview), onClick = onWebViewPreview))
             }
@@ -314,6 +328,7 @@ fun ChatMessageActionsSheet(
                             onDismissRequest()
                             action.onClick()
                         },
+                        enabled = action.enabled,
                         shapes = ListItemDefaults.segmentedShapes(index = index, count = actions.size),
                         colors = if (action.destructive) {
                             ListItemDefaults.segmentedColors(

@@ -48,6 +48,7 @@ import me.rerere.rikkahub.service.QueuedMessage
 import me.rerere.rikkahub.service.QueuedNotice
 import me.rerere.rikkahub.service.SteerTiming
 import me.rerere.rikkahub.service.queuedMessageAction
+import me.rerere.rikkahub.ui.components.message.MessageQuoteBlock
 import me.rerere.rikkahub.ui.hooks.ChatInputState
 import org.koin.compose.koinInject
 
@@ -139,7 +140,7 @@ internal fun MessageQueuePanel(
                                             is UIMessagePart.Video -> attachmentLabels[3]
                                             else -> ""
                                         }
-                                    },
+                                    }.ifBlank { message.quote?.truncatedText(240).orEmpty() },
                                     style = MaterialTheme.typography.bodySmall,
                                     maxLines = 2,
                                     overflow = TextOverflow.Ellipsis,
@@ -221,6 +222,7 @@ internal fun MessageQueuePanel(
             ChatInputState().apply {
                 editingMessage = message.id
                 setContents(message.parts)
+                updateQuote(message.quote)
             }
         }
         // MOD: 这份输入状态属于对话框，在图片上画完的保存也归对话框的作用域，关掉对话框时取消并清理
@@ -238,6 +240,7 @@ internal fun MessageQueuePanel(
             title = { Text(stringResource(R.string.chat_page_queue_edit_title)) },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    input.quote?.let { MessageQuoteBlock(it) }
                     if (input.messageContent.isNotEmpty()) MediaFileInputRow(input, importer)
                     TextField(
                         state = input.textContent,

@@ -7,6 +7,7 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.background
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
@@ -71,6 +72,7 @@ import me.rerere.ai.ui.RikkaCardValidator
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessageAnnotation
 import me.rerere.ai.ui.UIMessagePart
+import me.rerere.ai.ui.MessageQuote
 import me.rerere.ai.ui.isEmptyUIMessage
 import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.File02
@@ -106,11 +108,36 @@ import me.rerere.rikkahub.ui.theme.rememberChatFontFamily
 import me.rerere.rikkahub.utils.JsonInstant
 import me.rerere.rikkahub.utils.openUrl
 import me.rerere.rikkahub.utils.urlDecode
+import kotlin.uuid.Uuid
 import me.rerere.ui.charts.ChartCard
 import me.rerere.ui.charts.ChartSpec
 import me.rerere.ui.webview.WebViewContentCache
 import java.util.Locale
 import kotlin.time.Duration.Companion.milliseconds
+
+internal data class MessageQuoteActionState(
+    val bubbleLongPressEnabled: Boolean,
+    val actionSheetVisible: Boolean,
+    val enabled: Boolean,
+)
+
+internal fun messageQuoteActionState(
+    role: MessageRole,
+    showAssistantBubble: Boolean,
+    sourceVisible: Boolean,
+): MessageQuoteActionState = if (role == MessageRole.ASSISTANT) {
+    MessageQuoteActionState(
+        bubbleLongPressEnabled = showAssistantBubble && sourceVisible,
+        actionSheetVisible = true,
+        enabled = sourceVisible,
+    )
+} else {
+    MessageQuoteActionState(
+        bubbleLongPressEnabled = false,
+        actionSheetVisible = false,
+        enabled = false,
+    )
+}
 
 @Composable
 fun ChatMessage(
@@ -132,6 +159,9 @@ fun ChatMessage(
     onClearTranslation: (UIMessage) -> Unit = {},
     onToolApproval: ((toolCallId: String, approved: Boolean, reason: String) -> Unit)? = null,
     onToolAnswer: ((toolCallId: String, answer: String) -> Unit)? = null,
+    onQuote: ((MessageQuote) -> Unit)? = null,
+    onQuoteClick: (Uuid) -> Unit = {},
+    quoteEnabled: Boolean = true,
 ) {
     val message = node.messages[node.selectIndex]
     if (message.isContextCheckpoint) {
@@ -161,6 +191,12 @@ fun ChatMessage(
         return
     }
     val settings = LocalSettings.current.displaySetting
+    val quoteDisabledReason = if (quoteEnabled) null else stringResource(R.string.chat_quote_unavailable_context)
+    val quoteActionState = messageQuoteActionState(
+        role = message.role,
+        showAssistantBubble = settings.showAssistantBubble,
+        sourceVisible = quoteEnabled,
+    )
     val chatFontFamily = LocalChatFontFamily.current ?: rememberChatFontFamily(settings)
     val textStyle = LocalTextStyle.current.copy(
         fontSize = LocalTextStyle.current.fontSize * settings.fontSizeRatio,
@@ -213,6 +249,10 @@ fun ChatMessage(
                 onToolApproval = onToolApproval,
                 onToolAnswer = onToolAnswer,
                 onUserMessageClick = if (message.role == MessageRole.USER) onEdit else null,
+                quote = message.quote,
+                onQuoteClick = onQuoteClick,
+                sourceMessageId = message.id,
+                onQuote = onQuote?.takeIf { quoteActionState.bubbleLongPressEnabled },
             )
 
             message.translation?.let { translation ->
@@ -226,7 +266,7 @@ fun ChatMessage(
         val showActions = if (lastMessage) {
             !loading
         } else {
-            message.parts.isEmptyUIMessage().not()
+            !message.parts.isEmptyUIMessage() || message.quote?.isEmpty == false
         }
 
         val motionScheme = MaterialTheme.motionScheme
@@ -275,6 +315,23 @@ fun ChatMessage(
             onSelectAndCopy = {
                 showSelectCopySheet = true
             },
+            // Keep a whole-message quote entry in the action sheet. This is also the fallback
+            // when assistant bubbles are hidden, since there is no bubble long-press target in
+            // that setting. A context-gated disabled action remains visible when the source was
+            // trimmed so the user gets the reason instead of an apparently missing feature.
+            onQuote = if (quoteActionState.actionSheetVisible) {
+                if (quoteActionState.enabled && onQuote != null) {
+                    { onQuote(MessageQuote(sourceMessageId = message.id, quotedText = message.toText())) }
+                } else if (quoteDisabledReason != null) {
+                    {}
+                } else {
+                    null
+                }
+            } else {
+                null
+            },
+            quoteEnabled = quoteActionState.enabled,
+            quoteDisabledReason = quoteDisabledReason,
             isFavorite = isFavorite,
             onToggleFavorite = onToggleFavorite,
             onWebViewPreview = {
@@ -323,6 +380,10 @@ private fun MessagePartsBlock(
     onToolApproval: ((toolCallId: String, approved: Boolean, reason: String) -> Unit)? = null,
     onToolAnswer: ((toolCallId: String, answer: String) -> Unit)? = null,
     onUserMessageClick: (() -> Unit)? = null,
+    quote: MessageQuote? = null,
+    onQuoteClick: (Uuid) -> Unit = {},
+    sourceMessageId: Uuid,
+    onQuote: ((MessageQuote) -> Unit)? = null,
 ) {
     val context = LocalContext.current
     val navController = LocalNavController.current
@@ -363,6 +424,12 @@ private fun MessagePartsBlock(
 
     // Render parts in original order (group thinking/tool as chain-of-thought)
     val groupedParts = remember(parts) { parts.groupMessageParts() }
+    if (role == MessageRole.USER && quote != null) {
+        MessageQuoteBlock(
+            quote = quote,
+            onClick = { onQuoteClick(quote.sourceMessageId) },
+        )
+    }
     groupedParts.fastForEach { block ->
         when (block) {
             is MessagePartBlock.ThinkingBlock -> {
@@ -520,25 +587,40 @@ private fun MessagePartsBlock(
                                             role = role,
                                             color = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = settings.displaySetting.bubbleOpacity),
                                             modifier = if (hasInlinePreview) Modifier else Modifier.animateContentSize(),
+                                            onLongClick = onQuote?.let {
+                                                {
+                                                    it(
+                                                        assistantBubbleQuote(
+                                                            sourceMessageId = sourceMessageId,
+                                                            snapshot = MarkdownParagraphSnapshot(
+                                                                index = 0,
+                                                                text = processedContent,
+                                                                sourcePartIndex = block.index,
+                                                            ),
+                                                            isPartial = streamingText,
+                                                        )
+                                                    )
+                                                }
+                                            },
                                         ) {
                                             cardContent()
                                         }
                                     } else {
                                         val splitByParagraph = settings.displaySetting.splitAssistantBubbleByParagraph
                                         // 拆成多个气泡只影响显示，消息本身还是一条
-                                        val paragraphs = remember(processedContent, splitByParagraph) {
-                                            if (splitByParagraph) {
-                                                splitMarkdownParagraphs(processedContent).ifEmpty { listOf(processedContent) }
-                                            } else {
-                                                listOf(processedContent)
-                                            }
+                                        val paragraphSnapshots = remember(processedContent, splitByParagraph, block.index) {
+                                            assistantBubbleParagraphSnapshots(
+                                                sourcePartIndex = block.index,
+                                                processedContent = processedContent,
+                                                splitByParagraph = splitByParagraph,
+                                            )
                                         }
                                         Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                                            paragraphs.fastForEachIndexed { index, paragraph ->
-                                                key(index) {
-                                                    val paragraphStreaming = streamingText && index == paragraphs.lastIndex
-                                                    val paragraphHasPreview = remember(paragraph) {
-                                                        containsInlinePreviewFence(paragraph)
+                                            paragraphSnapshots.fastForEachIndexed { index, snapshot ->
+                                                key(snapshot.sourcePartIndex to snapshot.index) {
+                                                    val paragraphStreaming = streamingText && index == paragraphSnapshots.lastIndex
+                                                    val paragraphHasPreview = remember(snapshot.text) {
+                                                        containsInlinePreviewFence(snapshot.text)
                                                     }
                                                     ChatMessageBubble(
                                                         role = role,
@@ -548,9 +630,20 @@ private fun MessagePartsBlock(
                                                         } else {
                                                             Modifier.animateContentSize()
                                                         },
+                                                        onLongClick = onQuote?.let {
+                                                            {
+                                                                it(
+                                                                    assistantBubbleQuote(
+                                                                        sourceMessageId = sourceMessageId,
+                                                                        snapshot = snapshot,
+                                                                        isPartial = paragraphStreaming,
+                                                                    )
+                                                                )
+                                                            }
+                                                        },
                                                     ) {
                                                         MarkdownBlock(
-                                                            content = paragraph,
+                                                            content = snapshot.text,
                                                             streaming = paragraphStreaming,
                                                             onClickCitation = handleClickCitation,
                                                         )
@@ -714,6 +807,7 @@ private fun ChatMessageBubble(
     color: Color,
     modifier: Modifier = Modifier,
     onClick: (() -> Unit)? = null,
+    onLongClick: (() -> Unit)? = null,
     content: @Composable () -> Unit,
 ) {
     val interactionSource = remember { MutableInteractionSource() }
@@ -730,7 +824,14 @@ private fun ChatMessageBubble(
             .clipDrawing(shape)
             .background(color)
             .then(
-                if (onClick != null) {
+                if (onLongClick != null) {
+                    Modifier.combinedClickable(
+                        interactionSource = interactionSource,
+                        indication = ripple(),
+                        onClick = onClick ?: {},
+                        onLongClick = onLongClick,
+                    )
+                } else if (onClick != null) {
                     Modifier.clickable(interactionSource = interactionSource, indication = ripple(), onClick = onClick)
                 } else {
                     Modifier

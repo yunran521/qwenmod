@@ -1,6 +1,7 @@
 package me.rerere.rikkahub.data.model
 
 import me.rerere.ai.core.MessageRole
+import me.rerere.ai.ui.MessageQuote
 import me.rerere.ai.ui.ToolApprovalState
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
@@ -53,6 +54,64 @@ class ConversationMessagesTest {
         assertEquals("new", node.currentMessage.toText())
         assertEquals(MessageRole.ASSISTANT, node.currentMessage.role)
         assertEquals(modelId, node.currentMessage.modelId)
+    }
+
+    @Test
+    fun `editing without a quote preserves the original quote when requested`() {
+        val quote = MessageQuote(Uuid.random(), paragraphIndex = 1, quotedText = "quoted")
+        val reply = UIMessage.user("old").copy(quote = quote)
+        val conversation = conversationOf(reply.toMessageNode())
+
+        val edited = conversation.editMessage(
+            messageId = reply.id,
+            parts = listOf(UIMessagePart.Text("new")),
+            preserveQuote = true,
+        )
+
+        assertEquals(quote, edited.currentMessages.single().quote)
+    }
+
+    @Test
+    fun `quote-only user message is stored with its render snapshot`() {
+        val quote = MessageQuote(Uuid.random(), paragraphIndex = 0, quotedText = "source paragraph")
+        val user = UIMessage(
+            role = MessageRole.USER,
+            parts = emptyList(),
+            quote = quote,
+        )
+        val conversation = conversationOf(user.toMessageNode())
+
+        val stored = conversation.currentMessages.single()
+        assertEquals(quote, stored.quote)
+        assertEquals("source paragraph", stored.quote?.quotedText)
+    }
+
+    @Test
+    fun `editing a quote-only user message keeps its quote snapshot`() {
+        val quote = MessageQuote(Uuid.random(), paragraphIndex = 0, quotedText = "source paragraph")
+        val original = UIMessage(role = MessageRole.USER, parts = emptyList(), quote = quote)
+        val conversation = conversationOf(original.toMessageNode())
+
+        val edited = conversation.editMessage(original.id, emptyList(), quote = quote)
+
+        assertEquals(quote, edited.currentMessages.single().quote)
+        assertTrue(edited.currentMessages.single().parts.isEmpty())
+    }
+
+    @Test
+    fun `editing with an explicit clear removes the original quote`() {
+        val quote = MessageQuote(Uuid.random(), paragraphIndex = 1, quotedText = "quoted")
+        val reply = UIMessage.user("old").copy(quote = quote)
+        val conversation = conversationOf(reply.toMessageNode())
+
+        val edited = conversation.editMessage(
+            messageId = reply.id,
+            parts = listOf(UIMessagePart.Text("new")),
+            quote = null,
+            preserveQuote = false,
+        )
+
+        assertNull(edited.currentMessages.single().quote)
     }
 
     @Test
