@@ -24,39 +24,34 @@ private const val TAG = "BootReceiver"
 class BootReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         val action = intent.action
-        if (action != Intent.ACTION_BOOT_COMPLETED && action != Intent.ACTION_MY_PACKAGE_REPLACED) return
-        // MOD 3.8.25: 开机/覆盖安装后，有 Shizuku 授权时补回被系统丢掉的无障碍条目
-        runCatching {
-            AccessibilityAutoRestore.maybeRestore(context, "boot_or_update")
-        }.onFailure { Log.w(TAG, "restore accessibility entry failed", it) }
-        // MOD r14: 开机/覆盖安装后恢复通知栏读屏快捷入口
-        runCatching {
-            if (me.rerere.rikkahub.phoneuse.isPhoneUseCheckedInSystem(context)) {
-                ScreenPeekNotifier.showQuickEntry(context)
-            }
-        }.onFailure { Log.w(TAG, "show quick peek entry failed", it) }
+        restoreAfterBoot(
+            action = action,
+            restoreAccessibility = { AccessibilityAutoRestore.maybeRestore(context, "boot_or_update") },
+            restoreQuickEntry = {
+                if (me.rerere.rikkahub.phoneuse.isPhoneUseCheckedInSystem(context)) {
+                    ScreenPeekNotifier.showQuickEntry(context)
+                }
+            },
+            syncDiary = { BehaviorDiaryScheduler.sync(context) },
+            restoreReminders = { rescheduleReminders(context, action) },
+            syncCompanion = { CompanionAlarmScheduler.sync(context) },
+        )
+    }
+
+    private fun rescheduleReminders(context: Context, action: String?) {
         val entries = AlarmRegistry.load(context)
-        if (entries.isEmpty()) {
-            runCatching { CompanionAlarmScheduler.sync(context) }
-                .onFailure { Log.w(TAG, "sync companion alarm failed", it) }
-            return
-        }
+        if (entries.isEmpty()) return
 
         val now = System.currentTimeMillis()
         val rescheduled = mutableListOf<AlarmEntry>()
         for (entry in entries) {
-            val triggerAt = when {
-                entry.triggerAt > now -> entry.triggerAt
-                entry.repeat == ReminderRepeat.DAILY -> nextDailyTrigger(entry.triggerAt, now)
-                else -> null
-            }
             // 先清掉旧排期（覆盖安装时旧闹钟可能还在；同 id 重排前取消不会留下重复项）
             runCatching { cancelAlarmEntry(context, entry) }
-            if (triggerAt == null) {
+            val updated = entry.afterBoot(now)
+            if (updated == null) {
                 Log.i(TAG, "drop missed one-shot alarm #${entry.id} (${entry.label})")
                 continue
             }
-            val updated = entry.copy(triggerAt = triggerAt)
             // 开机广播里没有精确闹钟的临时豁免，拿不到精确权限时退化为不精确闹钟
             if (scheduleAlarmEntry(context, updated, allowInexactFallback = true)) {
                 rescheduled += updated
@@ -65,9 +60,30 @@ class BootReceiver : BroadcastReceiver() {
             }
         }
         AlarmRegistry.save(context, rescheduled)
-        // MOD r14: 开机/覆盖安装后同时重排 23:30 的催睡检查
-        runCatching { CompanionAlarmScheduler.sync(context) }
-            .onFailure { Log.w(TAG, "sync companion alarm failed", it) }
         Log.i(TAG, "rescheduled ${rescheduled.size}/${entries.size} alarms after $action")
     }
+}
+
+internal fun AlarmEntry.afterBoot(now: Long): AlarmEntry? = when {
+    triggerAt > now -> this
+    repeat == ReminderRepeat.DAILY -> copy(triggerAt = nextDailyTrigger(triggerAt, now))
+    else -> null
+}
+
+// Clock changes belong to BehaviorDiaryTimeReceiver. Each boot task can be disabled independently.
+internal fun restoreAfterBoot(
+    action: String?,
+    restoreAccessibility: () -> Unit,
+    restoreQuickEntry: () -> Unit,
+    syncDiary: () -> Unit,
+    restoreReminders: () -> Unit,
+    syncCompanion: () -> Unit,
+) {
+    if (action != Intent.ACTION_BOOT_COMPLETED && action != Intent.ACTION_MY_PACKAGE_REPLACED) return
+    runCatching(restoreAccessibility).onFailure { Log.w(TAG, "restore accessibility entry failed", it) }
+    runCatching(restoreQuickEntry).onFailure { Log.w(TAG, "show quick peek entry failed", it) }
+    runCatching(syncDiary).onFailure { Log.w(TAG, "sync behavior diary failed", it) }
+    runCatching(restoreReminders).onFailure { Log.w(TAG, "reschedule reminders failed", it) }
+    // The 23:30 check reads the restored morning briefing, or falls back to the daily conversation.
+    runCatching(syncCompanion).onFailure { Log.w(TAG, "sync companion alarm failed", it) }
 }

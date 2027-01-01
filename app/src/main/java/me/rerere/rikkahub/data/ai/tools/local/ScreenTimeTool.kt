@@ -104,9 +104,11 @@ internal fun buildScreenTimeTool(context: Context, eventBus: AppEventBus): Tool 
             endTime = endRaw?.let { raw -> parseUsageTime(raw, zone) } ?: now
             startTime = if (beginRaw != null) {
                 parseUsageTime(beginRaw, zone)
-            } else when (rangePreset) {
-                "week" -> now.minusDays(7)
-                else -> now.toLocalDate().atStartOfDay(zone)
+            } else {
+                when (rangePreset) {
+                    "week" -> now.minusDays(7)
+                    else -> now.toLocalDate().atStartOfDay(zone)
+                }
             }
         } catch (e: Exception) {
             val payload = buildJsonObject {
@@ -182,61 +184,105 @@ private const val LOOKBACK_MS = 12L * 60 * 60 * 1000
  * - [excludedPackages] 中的包(如桌面 launcher)不计入结果, 其停留时间视为"无 App 前台".
  */
 @Suppress(
-    "DEPRECATION", // MOVE_TO_FOREGROUND/BACKGROUND 与 API29 的 ACTIVITY_RESUMED/PAUSED 值相同, 兼容 minSdk 26
-    "NewApi" // SCREEN_NON_INTERACTIVE 是编译期常量, 低版本设备不会产生该事件, 引用安全
+    "DEPRECATION",
+    "NewApi"
 )
-private fun computeForegroundTime(
+internal fun computeForegroundTime(
     usageStatsManager: UsageStatsManager,
     startMs: Long,
     endMs: Long,
     excludedPackages: Set<String>,
 ): Map<String, Long> {
-    val foregroundMs = HashMap<String, Long>()
-    // 向前回看一段时间以捕获"区间开始前就进入前台"的事件; 累加时再裁剪回 [startMs, endMs]
-    val events = usageStatsManager.queryEvents(startMs - LOOKBACK_MS, endMs)
+    // Look back far enough to recover an app that entered the foreground before the query range.
+    val usageEvents = usageStatsManager.queryEvents(startMs - LOOKBACK_MS, endMs)
     val event = UsageEvents.Event()
+    val sequence = buildList {
+        while (usageEvents.hasNextEvent()) {
+            usageEvents.getNextEvent(event)
+            add(
+                ScreenTimeUsageEvent(
+                    timestamp = event.timeStamp,
+                    packageName = event.packageName,
+                    eventType = event.eventType,
+                )
+            )
+        }
+    }
+    return computeForegroundTimeFromEvents(sequence, startMs, endMs, excludedPackages)
+}
 
-    // 当前正在计时的前台包及其起始时间; null 表示当前无 App 在前台(如停留桌面/息屏)
+/** A platform-neutral usage event used to keep foreground accounting deterministic in tests. */
+internal data class ScreenTimeUsageEvent(
+    val timestamp: Long,
+    val packageName: String? = null,
+    val eventType: Int,
+)
+
+/**
+ * Computes foreground time from an ordered UsageEvents sequence.
+ *
+ * Screen-off pauses the current foreground session. The package remains the active session while
+ * the display is off, so screen-on resumes it without requiring a new foreground event. This is
+ * how Android reports an app that stays foreground across keyguard unlock.
+ */
+@Suppress("DEPRECATION", "NewApi")
+internal fun computeForegroundTimeFromEvents(
+    events: Iterable<ScreenTimeUsageEvent>,
+    startMs: Long,
+    endMs: Long,
+    excludedPackages: Set<String>,
+): Map<String, Long> {
+    val foregroundMs = HashMap<String, Long>()
     var currentPkg: String? = null
-    var currentStart = 0L
+    var currentStart = startMs
+    var screenInteractive = true
 
-    // 结算当前前台段: 把 [currentStart, until) 与 [startMs, endMs] 的交集累加给 currentPkg
     fun settle(until: Long) {
         val pkg = currentPkg
-        currentPkg = null
-        if (pkg == null || pkg in excludedPackages) return // 排除的包不计入, 但仍清空计时状态
-        val from = maxOf(currentStart, startMs) // 裁掉 startMs 之前的部分
+        if (pkg == null || !screenInteractive || pkg in excludedPackages) {
+            currentStart = until
+            return
+        }
+        val from = maxOf(currentStart, startMs)
         val duration = until - from
         if (duration > 0) {
             foregroundMs[pkg] = (foregroundMs[pkg] ?: 0L) + duration
         }
+        currentStart = until
     }
 
-    while (events.hasNextEvent()) {
-        events.getNextEvent(event)
+    for (event in events) {
         when (event.eventType) {
             UsageEvents.Event.MOVE_TO_FOREGROUND -> {
                 if (event.packageName != currentPkg) {
-                    settle(event.timeStamp)         // 先结算上一个前台 App
-                    currentPkg = event.packageName  // 再开始为新 App 计时
-                    currentStart = event.timeStamp
+                    settle(event.timestamp)
+                    currentPkg = event.packageName
+                    currentStart = event.timestamp
                 }
             }
 
             UsageEvents.Event.MOVE_TO_BACKGROUND -> {
-                // 只结算当前正在计时的前台包; 其他包的 background 一律忽略(避免重叠/高估)
                 if (event.packageName == currentPkg) {
-                    settle(event.timeStamp)
+                    settle(event.timestamp)
+                    currentPkg = null
                 }
             }
 
-            // 息屏: 停止计时, 系统在息屏期间同样不计入屏幕使用时间
             UsageEvents.Event.SCREEN_NON_INTERACTIVE -> {
-                settle(event.timeStamp)
+                if (screenInteractive) {
+                    settle(event.timestamp)
+                    screenInteractive = false
+                }
+            }
+
+            UsageEvents.Event.SCREEN_INTERACTIVE -> {
+                if (!screenInteractive) {
+                    screenInteractive = true
+                    currentStart = event.timestamp
+                }
             }
         }
     }
-    // 区间结束时仍在前台的 App, 用 endMs 截断
     settle(endMs)
     return foregroundMs
 }
@@ -245,7 +291,7 @@ private fun computeForegroundTime(
  * 解析设备上所有桌面(HOME)应用的包名, 用于在屏幕使用时间里排除 launcher.
  * 查询所有响应 HOME intent 的 Activity, 覆盖默认及其他已安装的桌面应用.
  */
-private fun resolveLauncherPackages(pm: PackageManager): Set<String> {
+internal fun resolveLauncherPackages(pm: PackageManager): Set<String> {
     val intent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME)
     return runCatching {
         pm.queryIntentActivities(intent, 0)
@@ -254,7 +300,7 @@ private fun resolveLauncherPackages(pm: PackageManager): Set<String> {
     }.getOrDefault(emptySet())
 }
 
-private fun resolveAppName(pm: PackageManager, packageName: String): String {
+internal fun resolveAppName(pm: PackageManager, packageName: String): String {
     return runCatching {
         pm.getApplicationLabel(pm.getApplicationInfo(packageName, 0)).toString()
     }.getOrDefault(packageName)

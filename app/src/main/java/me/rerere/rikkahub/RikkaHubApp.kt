@@ -52,6 +52,7 @@ import me.rerere.rikkahub.di.appModule
 import me.rerere.rikkahub.di.dataSourceModule
 import me.rerere.rikkahub.di.repositoryModule
 import me.rerere.rikkahub.di.viewModelModule
+import me.rerere.rikkahub.service.BehaviorDiaryScheduler
 import me.rerere.rikkahub.service.ForegroundChannel
 import me.rerere.rikkahub.service.MediaCreationService
 import me.rerere.rikkahub.service.WebServerService
@@ -155,6 +156,15 @@ class RikkaHubApp : Application(), SingletonImageLoader.Factory {
         // MOD r14: 确保每天 23:30 的催睡检查已排期（没有早安简报时发到固定日常会话）
         runCatching { me.rerere.rikkahub.service.CompanionAlarmScheduler.sync(this) }
             .onFailure { Log.w(TAG, "sync companion alarm failed", it) }
+        // An alarm can start this process before its receiver runs. Keep the due date intact.
+        ProcessLifecycleOwner.get().lifecycle.addObserver(
+            LifecycleEventObserver { _, event ->
+                if (event == Lifecycle.Event.ON_START) {
+                    runCatching { BehaviorDiaryScheduler.restoreIfMissing(this) }
+                        .onFailure { Log.w(TAG, "restore behavior diary failed", it) }
+                }
+            }
+        )
 
         // set cursor window size to 32MB
         DatabaseUtil.setCursorWindowSize(32 * 1024 * 1024)
