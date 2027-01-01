@@ -1,5 +1,6 @@
 package me.rerere.rikkahub.ui.components.message.tools
 
+import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.res.stringResource
@@ -17,15 +18,14 @@ import me.rerere.hugeicons.stroke.Touch01
 import me.rerere.hugeicons.stroke.View
 import me.rerere.rikkahub.R
 import me.rerere.rikkahub.data.ai.tools.local.PHONE_USE_TOOL_NAME
+import me.rerere.rikkahub.data.ai.tools.local.phoneUseApprovalSummary
 
 /**
  * Phone Use: 一轮里会连续调用很多次, 标题和图标按 action 区分, 并带上该动作的关键参数
  *
- * 输出是给模型看的界面元素文本 (不是 JSON), 详情沿用默认渲染
+ * 摘要和详情只展示允许的操作信息，避免泄露输入文本、屏幕内容和截图。
  */
 object PhoneUseToolUI : ToolUIRenderer {
-    private const val TEXT_MAX_CHARS = 40
-
     override val toolName: String = PHONE_USE_TOOL_NAME
 
     override fun icon(context: ToolUIContext): ImageVector =
@@ -42,6 +42,13 @@ object PhoneUseToolUI : ToolUIRenderer {
             "wait" -> HugeIcons.Hourglass
             else -> HugeIcons.SmartPhone01
         }
+
+    override fun hasSummary(context: ToolUIContext): Boolean = true
+
+    @Composable
+    override fun Summary(context: ToolUIContext) {
+        Text(phoneUseApprovalSummary(context.arguments.toString()))
+    }
 
     @Composable
     override fun title(context: ToolUIContext): String {
@@ -78,10 +85,13 @@ object PhoneUseToolUI : ToolUIRenderer {
                 else -> generic
             }
 
-            "type" -> args.getStringContent("text")
-                ?.let { if (it.length > TEXT_MAX_CHARS) it.take(TEXT_MAX_CHARS) + "…" else it }
-                ?.let { stringResource(R.string.chat_message_tool_phone_use_type_text, it) }
-                ?: stringResource(R.string.chat_message_tool_phone_use_type)
+            // Never put typed text in an approval card or tool title. It can be a password,
+            // one-time code, payment detail, or other secret even when the target is unknown.
+            "type" -> buildString {
+                append(stringResource(R.string.chat_message_tool_phone_use_type))
+                if (args.getStringContent("submit")?.toBooleanStrictOrNull() == true) append(" submit=true")
+                target(context)?.let { append(' ').append(it) }
+            }
 
             "press" -> when (args.getStringContent("key")?.lowercase()) {
                 "back" -> stringResource(R.string.chat_message_tool_phone_use_press_back)
@@ -91,6 +101,9 @@ object PhoneUseToolUI : ToolUIRenderer {
                 "enter" -> stringResource(R.string.chat_message_tool_phone_use_press_enter)
                 else -> generic
             }
+
+            "click", "long_click", "scroll_forward", "scroll_backward", "expand", "collapse", "select", "dismiss" ->
+                target(context)?.let { "${args.getStringContent("action")} $it" } ?: generic
 
             "open_app" -> args.getStringContent("app")
                 ?.let { stringResource(R.string.chat_message_tool_phone_use_open_app_name, it) }
@@ -107,9 +120,14 @@ object PhoneUseToolUI : ToolUIRenderer {
         }
     }
 
-    /** 点击目标: 优先元素编号, 否则网格坐标 */
+    @Composable
+    override fun Preview(context: ToolUIContext, onDismissRequest: () -> Unit) {
+        Summary(context)
+    }
+
+    /** 点击目标优先元素编号，否则网格坐标。应用和节点标签在摘要中统一脱敏。 */
     private fun target(context: ToolUIContext): String? =
-        context.arguments.getStringContent("element")?.let { "#${it.trimNumber()}" }
+        context.arguments.getStringContent("element")?.let { "element #${it.trimNumber()}" }
             ?: point(context, "x", "y")
 
     private fun point(context: ToolUIContext, xKey: String, yKey: String): String? {
@@ -119,5 +137,6 @@ object PhoneUseToolUI : ToolUIRenderer {
     }
 
     // 模型常把整数写成 500.0
-    private fun String.trimNumber(): String = removeSuffix(".0")
+    private fun String.trimNumber(): String =
+        toDoubleOrNull()?.takeIf { it.isFinite() }?.toString()?.removeSuffix(".0") ?: "?"
 }

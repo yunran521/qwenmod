@@ -52,8 +52,14 @@ class LongScreenshotCapturerTest {
         }
 
         override suspend fun captureScreen() = PhoneScreen(
-            packageName = null, appLabel = null, packages = emptySet(), width = 1080, height = 2400,
-            keyboardVisible = false, elements = emptyList(), truncated = false,
+            packageName = null,
+            appLabel = null,
+            packages = emptySet(),
+            width = 1080,
+            height = 2400,
+            keyboardVisible = false,
+            elements = emptyList(),
+            truncated = false,
         )
 
         override suspend fun gesture(fromX: Float, fromY: Float, toX: Float, toY: Float, durationMs: Long): Boolean {
@@ -69,9 +75,13 @@ class LongScreenshotCapturerTest {
 
         override fun visiblePackages(): Set<String> = error("unused")
         override suspend fun strokeGesture(segments: List<PhoneGestureSegment>) = error("unused")
-        override suspend fun nodeAction(elementIndex: Int, action: PhoneNodeAction) = error("unused")
+        override suspend fun nodeAction(
+            snapshot: PhoneScreen,
+            elementIndex: Int,
+            action: PhoneNodeAction
+        ) = error("unused")
         override suspend fun awaitUiIdle(quietMs: Long, timeoutMs: Long) = error("unused")
-        override suspend fun setText(elementIndex: Int?, text: String) = error("unused")
+        override suspend fun setText(snapshot: PhoneScreen, elementIndex: Int, text: String) = error("unused")
         override suspend fun pressKey(key: PhoneKey) = error("unused")
         override fun listApps() = error("unused")
         override fun openApp(packageName: String) = error("unused")
@@ -135,7 +145,10 @@ class LongScreenshotCapturerTest {
 
         assertEquals(LongScreenshotOutcome.Cancelled, run(null, stop = true))
         assertEquals(LongScreenshotOutcome.Failed(R.string.assistant_long_screenshot_unavailable.toString()), run(null))
-        assertEquals(LongScreenshotOutcome.Failed(R.string.assistant_long_screenshot_protected.toString()), run({ null }))
+        assertEquals(
+            LongScreenshotOutcome.Failed(R.string.assistant_long_screenshot_protected.toString()),
+            run({ null })
+        )
         assertEquals(0, writes)
         val single = run({ byteArrayOf(1) }) as LongScreenshotOutcome.Attached
         assertTrue(single.fallbackSinglePage)
@@ -197,7 +210,10 @@ class LongScreenshotCapturerTest {
 
     @Test fun nullSystemFrameReportsProtectionAndRestoresOverlay() = runTest {
         val result = capturer(connected = false, systemSource = { null }).capture(hide)
-        assertEquals(LongScreenshotResult.ProtectedScreen(R.string.assistant_long_screenshot_protected.toString()), result)
+        assertEquals(
+            LongScreenshotResult.ProtectedScreen(R.string.assistant_long_screenshot_protected.toString()),
+            result
+        )
         assertRestored(0)
     }
 

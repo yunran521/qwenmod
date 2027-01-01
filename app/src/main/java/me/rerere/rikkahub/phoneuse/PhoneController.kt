@@ -40,7 +40,14 @@ data class PhoneGestureSegment(val strokes: List<PhoneStroke>)
 
 /** 元素上可以直接执行的无障碍节点动作，比按坐标点更准 */
 enum class PhoneNodeAction {
-    CLICK, LONG_CLICK, SCROLL_FORWARD, SCROLL_BACKWARD, EXPAND, COLLAPSE, SELECT, DISMISS,
+    CLICK,
+    LONG_CLICK,
+    SCROLL_FORWARD,
+    SCROLL_BACKWARD,
+    EXPAND,
+    COLLAPSE,
+    SELECT,
+    DISMISS,
 }
 
 /** 屏幕上一个可以操作或带文字的元素，[index] 在下一次 [PhoneController.captureScreen] 之前有效，坐标是屏幕像素 */
@@ -110,8 +117,16 @@ data class PhoneScreen(
 data class PhoneApp(val packageName: String, val label: String)
 
 enum class PhoneKey {
-    BACK, HOME, RECENTS, NOTIFICATIONS,
-    QUICK_SETTINGS, POWER_DIALOG, LOCK_SCREEN, TAKE_SCREENSHOT, TOGGLE_SPLIT_SCREEN, ACCESSIBILITY_SHORTCUT,
+    BACK,
+    HOME,
+    RECENTS,
+    NOTIFICATIONS,
+    QUICK_SETTINGS,
+    POWER_DIALOG,
+    LOCK_SCREEN,
+    TAKE_SCREENSHOT,
+    TOGGLE_SPLIT_SCREEN,
+    ACCESSIBILITY_SHORTCUT,
     ENTER,
 }
 
@@ -129,6 +144,15 @@ interface PhoneController {
     /** 读取当前屏幕上的元素，不包含本应用自己的悬浮窗 */
     suspend fun captureScreen(): PhoneScreen
 
+    /**
+     * Checks whether [snapshot] is still live without replacing the immutable observation or
+     * the service's node list. Implementations fail closed when they cannot prove freshness.
+     */
+    suspend fun isSnapshotCurrent(snapshot: PhoneScreen): Boolean = false
+
+    /** Changes on external UI events, including a transient window that closes during a screenshot. */
+    val uiChangeSequence: Long? get() = null
+
     /** JPEG 截图，长边不超过 [maxSide] */
     suspend fun screenshot(maxSide: Int): ByteArray
 
@@ -141,14 +165,14 @@ interface PhoneController {
      */
     suspend fun strokeGesture(segments: List<PhoneGestureSegment>): Boolean
 
-    /** 对最近一次 captureScreen 里编号为 [elementIndex] 的元素执行节点动作，不支持时返回 false */
-    suspend fun nodeAction(elementIndex: Int, action: PhoneNodeAction): Boolean
+    /** 对 [snapshot] 里编号为 [elementIndex] 的元素执行节点动作，快照失效或不支持时返回 false */
+    suspend fun nodeAction(snapshot: PhoneScreen, elementIndex: Int, action: PhoneNodeAction): Boolean
 
     /** 等界面安静下来：离最近一次界面变化事件超过 [quietMs]，最多等 [timeoutMs]；安静了返回 true */
     suspend fun awaitUiIdle(quietMs: Long, timeoutMs: Long): Boolean
 
-    /** 把文字填进 [elementIndex] 指向的输入框；为空时填进当前有输入焦点的输入框 */
-    suspend fun setText(elementIndex: Int?, text: String): Boolean
+    /** 只在 [snapshot] 仍有效时把文字填进 [elementIndex] 指向的输入框 */
+    suspend fun setText(snapshot: PhoneScreen, elementIndex: Int, text: String): Boolean
 
     suspend fun pressKey(key: PhoneKey): Boolean
 

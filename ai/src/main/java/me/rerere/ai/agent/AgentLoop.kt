@@ -120,11 +120,7 @@ internal class AgentLoop(
                 } else {
                     part.inputAsJson()
                 }
-                if (part.approvalState == ToolApprovalState.Auto && definition.needsApproval(args)) {
-                    part.copy(approvalState = ToolApprovalState.Pending)
-                } else {
-                    part
-                }
+                part.requestApproval(definition, args)
             }
         )
         if (updated != current) update(updated)
@@ -220,7 +216,10 @@ internal class AgentLoop(
             // meaningfulContentObserved 可能仍是 false，但界面上已经留下了“思考了 X 秒”这条消息。
             val partial = lastRaw ?: latest
             val hasPreviewParts = partial.parts.size > base.parts.size
-            if ((!meaningfulContentObserved && !hasPreviewParts) || recoverableTerminalObserved || interruptionEmitted) return
+            if ((!meaningfulContentObserved && !hasPreviewParts) || recoverableTerminalObserved ||
+                interruptionEmitted) {
+                return
+            }
             val cleaned = partial.copy(
                 parts = partial.parts.filterNot { it is UIMessagePart.Tool && !it.isExecuted },
                 streamInterrupted = true,
@@ -516,7 +515,10 @@ internal class AgentLoop(
             else -> MAX_SELF_MANAGED_TOOL_TIMEOUT_MILLIS
         }
         currentCoroutineContext().ensureActive()
-        val output = withTimeout(timeout) { definition.execute(args) }
+        val output = withTimeout(timeout) {
+            val policy = definition.needsApproval
+            if (policy is SnapshotApproval) policy.execute(tool, definition, args) else definition.execute(args)
+        }
         currentCoroutineContext().ensureActive()
         output.ifEmpty { listOf(UIMessagePart.Text(EMPTY_TOOL_OUTPUT)) }
     } catch (e: TimeoutCancellationException) {

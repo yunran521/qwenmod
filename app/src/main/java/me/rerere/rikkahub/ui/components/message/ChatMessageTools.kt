@@ -55,6 +55,8 @@ import me.rerere.hugeicons.stroke.Tick01
 import me.rerere.hugeicons.stroke.Tools
 import me.rerere.rikkahub.R
 import me.rerere.rikkahub.data.ai.tools.local.ASK_USER_TOOL_NAME
+import me.rerere.rikkahub.data.ai.tools.local.PHONE_USE_TOOL_NAME
+import me.rerere.rikkahub.data.ai.tools.local.phoneUseApprovalSummary
 import me.rerere.rikkahub.data.model.Assistant
 import me.rerere.rikkahub.ui.components.message.tools.DefaultToolPreview
 import me.rerere.rikkahub.ui.components.message.tools.ToolUIContext
@@ -142,6 +144,10 @@ fun ChainOfThoughtScope.ChatMessageNoticeStep(notice: UIMessagePart.Notice) {
     )
 }
 
+// Keep screen text, OCR and images out of the plain-text fallback and inline gallery.
+internal fun UIMessagePart.Tool.forPreview(): UIMessagePart.Tool =
+    if (toolName == PHONE_USE_TOOL_NAME) copy(input = phoneUseApprovalSummary(input), output = emptyList()) else this
+
 @Composable
 fun ChainOfThoughtScope.ChatMessageToolStep(
     tool: UIMessagePart.Tool,
@@ -169,12 +175,13 @@ fun ChainOfThoughtScope.ChatMessageToolStep(
         }
     }
     // 输出不是 JSON (例如超长被截断后只剩文本预览) 时, 定制渲染器读不到任何字段, 详情改用默认渲染展示原文
-    val outputUnparsable = tool.isExecuted && outputJson == null
+    val preview = remember(tool) { tool.forPreview() }
+    val outputUnparsable = preview.isExecuted && outputJson == null
     val context = remember(tool, loading, assistant) {
         ToolUIContext(
-            tool = tool,
+            tool = preview,
             arguments = tool.inputAsJson(),
-            content = if (tool.isExecuted) outputJson ?: JsonObject(emptyMap()) else null,
+            content = if (preview.isExecuted) outputJson ?: JsonObject(emptyMap()) else null,
             loading = loading,
             assistant = assistant,
         )
@@ -194,7 +201,7 @@ fun ChainOfThoughtScope.ChatMessageToolStep(
     // 执行出错（含被拒绝）时输出是带 error 字段的 JSON，见 AgentLoop 的 errorOutput；
     // 用户主动取消/暂停带入的 cancelled error 不算执行失败，避免卡片仍呈现红色错误态
     val failed = isDenied || (!isCancelled && outputJson?.jsonObjectOrNull?.get("error").let { it != null && it !is JsonNull })
-    val images = tool.output.filterIsInstance<UIMessagePart.Image>()
+    val images = preview.output.filterIsInstance<UIMessagePart.Image>()
     val duration = rememberToolDuration(tool, loading)
 
     // 摘要由注册的渲染器决定; 图片输出与拒绝原因为所有工具通用

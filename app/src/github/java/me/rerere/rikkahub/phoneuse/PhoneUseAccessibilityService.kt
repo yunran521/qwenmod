@@ -1,8 +1,8 @@
 package me.rerere.rikkahub.phoneuse
 
 import android.accessibilityservice.AccessibilityService
-import android.annotation.SuppressLint
 import android.accessibilityservice.GestureDescription
+import android.annotation.SuppressLint
 import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.Path
@@ -41,6 +41,7 @@ private const val MAX_LABEL_CHARS = 80
 
 // GestureDescription 一次手势最多允许 10 根手指
 private const val MAX_GESTURE_FINGERS = 10
+
 // 节点自己不接受动作时最多往上找几层父节点
 private const val NODE_ACTION_ANCESTOR_DEPTH = 4
 private const val UI_IDLE_POLL_MS = 80L
@@ -58,13 +59,23 @@ class PhoneUseAccessibilityService : AccessibilityService(), PhoneController {
     private val manager: PhoneUseManager by inject()
     private val indicator by lazy { GestureIndicator(this) }
 
-    // 和最近一次 captureScreen 返回的元素一一对应，节点动作和 setText 靠它找到节点
-    @Volatile
-    private var nodes: List<AccessibilityNodeInfo> = emptyList()
+    private data class Observation(val screen: PhoneScreen, val nodes: List<AccessibilityNodeInfo>)
+
+    private val observationLock = Any()
+    private var observation: Observation? = null
+
+    private fun replaceObservation(next: Observation?) {
+        val previous = synchronized(observationLock) { observation.also { observation = next } }
+        previous?.nodes?.forEach(::recycleQuietly)
+    }
 
     // 最近一次来自别家应用的界面变化时间（uptimeMillis），用来等界面稳定
     @Volatile
     private var lastUiEventAt: Long = 0L
+
+    @Volatile
+    override var uiChangeSequence: Long = 0L
+        private set
 
     override fun onServiceConnected() {
         Log.i(TAG, "onServiceConnected")
@@ -86,9 +97,7 @@ class PhoneUseAccessibilityService : AccessibilityService(), PhoneController {
         manager.detach(this)
         indicator.dismiss()
         // r13: 释放持有的无障碍节点
-        val old = nodes
-        nodes = emptyList()
-        old.forEach { recycleQuietly(it) }
+        replaceObservation(null)
         super.onDestroy()
     }
 
@@ -101,7 +110,9 @@ class PhoneUseAccessibilityService : AccessibilityService(), PhoneController {
         if (event == null) return
         // 自己的窗口（悬浮窗、界面）引起的变化不算
         val pkg = event.packageName?.toString()
-        if (pkg == null || pkg == packageName) return
+        if (pkg == packageName) return
+        uiChangeSequence++
+        if (pkg == null) return
         lastUiEventAt = SystemClock.uptimeMillis()
         if (me.rerere.rikkahub.skill.SkillRecorder.isRecording()) {
             me.rerere.rikkahub.skill.SkillRecorder.onAccessibilityEvent(event, applicationContext)
@@ -215,7 +226,9 @@ class PhoneUseAccessibilityService : AccessibilityService(), PhoneController {
             val type = w.type
             if (type != AccessibilityWindowInfo.TYPE_APPLICATION &&
                 !(type == AccessibilityWindowInfo.TYPE_SYSTEM && w.isFocused)
-            ) continue
+            ) {
+                continue
+            }
             val root = runCatching { w.root }.getOrNull() ?: continue
             val pkg = root.packageName?.toString()
             if (pkg == packageName) {
@@ -259,6 +272,11 @@ class PhoneUseAccessibilityService : AccessibilityService(), PhoneController {
     }
 
     override suspend fun captureScreen(): PhoneScreen = withContext(Dispatchers.Default) {
+        readScreen().also(::replaceObservation).screen
+    }
+
+    // A live check owns its temporary nodes and never publishes a new element index.
+    private fun readScreen(): Observation {
         val size = screenSize()
         val screenBounds = Rect(0, 0, size.x, size.y)
         val targets = targetWindows()
@@ -327,7 +345,8 @@ class PhoneUseAccessibilityService : AccessibilityService(), PhoneController {
                         maxLength = if (node.isEditable) node.maxTextLength.takeIf { it > 0 } else null,
                         // r13: getStateDescription 是 API 30 新增的，低版本直接读会崩溃
                         stateDescription = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                            @Suppress("NewApi") node.stateDescription?.toString()?.takeIf { it.isNotBlank() }
+                            @Suppress("NewApi")
+                            node.stateDescription?.toString()?.takeIf { it.isNotBlank() }
                         } else {
                             null
                         },
@@ -409,10 +428,6 @@ class PhoneUseAccessibilityService : AccessibilityService(), PhoneController {
         }
         // 未被列为元素的 root 释放；被过滤的候选节点已在上面释放（重复 recycle 安全）
         targets.forEach { w -> if (w.root !in kept) recycleQuietly(w.root) }
-        val previousNodes = nodes
-        nodes = collected
-        previousNodes.forEach { recycleQuietly(it) }
-
         val topPackage = layers.firstOrNull()?.window?.packageName
         val packages = layers.mapNotNullTo(mutableSetOf()) { it.window.packageName }
         val hasTouchOutside = layers.any { it.window.touchOutside }
@@ -420,7 +435,7 @@ class PhoneUseAccessibilityService : AccessibilityService(), PhoneController {
             if (hasTouchOutside) add("touch_outside")
             if (hasViewOverlap) add("view_overlap")
         }.joinToString("+").takeIf { it.isNotEmpty() }
-        PhoneScreen(
+        val screen = PhoneScreen(
             packageName = topPackage,
             appLabel = topPackage?.let(::appLabel),
             packages = packages,
@@ -434,6 +449,41 @@ class PhoneUseAccessibilityService : AccessibilityService(), PhoneController {
             overlayReason = overlayReason,
             omittedCoveredCount = omittedCovered,
         )
+        return Observation(screen, collected)
+    }
+
+    override suspend fun isSnapshotCurrent(snapshot: PhoneScreen): Boolean = withContext(Dispatchers.Default) {
+        val live = readScreen()
+        try {
+            // Compare the full visible tree (including added nodes, focus, bounds and password
+            // flags) and Android's source/window node identities, even for identical-looking rows.
+            synchronized(observationLock) {
+                val observed = observation ?: return@synchronized false
+                observed.screen === snapshot && live.screen == snapshot && observed.nodes == live.nodes
+            }
+        } finally {
+            live.nodes.forEach(::recycleQuietly)
+        }
+    }
+
+    // A concurrent observer can replace and recycle the node list after the freshness check.
+    // Pin a copy under the same lock, never resolve an old index against the replacement.
+    @Suppress("DEPRECATION")
+    private inline fun withObservedNode(
+        snapshot: PhoneScreen,
+        index: Int,
+        block: (AccessibilityNodeInfo) -> Boolean,
+    ): Boolean {
+        val node = synchronized(observationLock) {
+            val current = observation ?: return false
+            if (current.screen !== snapshot) return false
+            AccessibilityNodeInfo.obtain(current.nodes.getOrNull(index) ?: return false)
+        }
+        return try {
+            block(node)
+        } finally {
+            recycleQuietly(node)
+        }
     }
 
     private fun AccessibilityNodeInfo.ownLabel(): String =
@@ -472,20 +522,21 @@ class PhoneUseAccessibilityService : AccessibilityService(), PhoneController {
     private fun actionName(id: Int): String? {
         // ACTION_IME_ENTER 等是 API 30 才有的静态字段，低版本访问会 NoSuchFieldError，按系统版本分支
         val imeEnterId = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            @Suppress("NewApi") AccessibilityAction.ACTION_IME_ENTER.id
+            @Suppress("NewApi")
+            AccessibilityAction.ACTION_IME_ENTER.id
         } else {
             Int.MIN_VALUE
         }
         return when (id) {
             AccessibilityAction.ACTION_CLICK.id -> "click"
-        AccessibilityAction.ACTION_LONG_CLICK.id -> "long_click"
-        AccessibilityAction.ACTION_SCROLL_FORWARD.id -> "scroll_forward"
-        AccessibilityAction.ACTION_SCROLL_BACKWARD.id -> "scroll_backward"
-        AccessibilityAction.ACTION_EXPAND.id -> "expand"
-        AccessibilityAction.ACTION_COLLAPSE.id -> "collapse"
-        AccessibilityAction.ACTION_SELECT.id -> "select"
-        AccessibilityAction.ACTION_CLEAR_SELECTION.id -> "clear_selection"
-        AccessibilityAction.ACTION_DISMISS.id -> "dismiss"
+            AccessibilityAction.ACTION_LONG_CLICK.id -> "long_click"
+            AccessibilityAction.ACTION_SCROLL_FORWARD.id -> "scroll_forward"
+            AccessibilityAction.ACTION_SCROLL_BACKWARD.id -> "scroll_backward"
+            AccessibilityAction.ACTION_EXPAND.id -> "expand"
+            AccessibilityAction.ACTION_COLLAPSE.id -> "collapse"
+            AccessibilityAction.ACTION_SELECT.id -> "select"
+            AccessibilityAction.ACTION_CLEAR_SELECTION.id -> "clear_selection"
+            AccessibilityAction.ACTION_DISMISS.id -> "dismiss"
             AccessibilityAction.ACTION_SET_TEXT.id -> "set_text"
             imeEnterId -> "ime_enter"
             else -> null
@@ -627,7 +678,9 @@ class PhoneUseAccessibilityService : AccessibilityService(), PhoneController {
 
         // 用第一根手指的起点和终点给用户看个大概轨迹
         val firstStart = segments.first().strokes.first().points.first()
-        val firstEnd = segments.asReversed().firstNotNullOfOrNull { it.strokes.first().points.lastOrNull() } ?: firstStart
+        val firstEnd = segments.asReversed().firstNotNullOfOrNull {
+            it.strokes.first().points.lastOrNull()
+        } ?: firstStart
         val totalDuration = segments.sumOf { it.strokes.first().durationMs }
         return withContext(Dispatchers.Main) {
             indicator.show(firstStart.x, firstStart.y, firstEnd.x, firstEnd.y, totalDuration)
@@ -713,7 +766,9 @@ class PhoneUseAccessibilityService : AccessibilityService(), PhoneController {
         return BuiltStroke(path, PhonePoint(endX, endY))
     }
 
-    private suspend fun dispatchAndWait(gesture: GestureDescription): Boolean = suspendCancellableCoroutine { continuation ->
+    private suspend fun dispatchAndWait(
+        gesture: GestureDescription,
+    ): Boolean = suspendCancellableCoroutine { continuation ->
         val dispatched = dispatchGesture(
             gesture,
             object : GestureResultCallback() {
@@ -730,24 +785,31 @@ class PhoneUseAccessibilityService : AccessibilityService(), PhoneController {
         if (!dispatched && continuation.isActive) continuation.resume(false)
     }
 
-    override suspend fun nodeAction(elementIndex: Int, action: PhoneNodeAction): Boolean = withContext(Dispatchers.Default) {
-        val node = nodes.getOrNull(elementIndex) ?: return@withContext false
+    override suspend fun nodeAction(
+        snapshot: PhoneScreen,
+        elementIndex: Int,
+        action: PhoneNodeAction,
+    ): Boolean = withContext(Dispatchers.Default) {
+        withObservedNode(snapshot, elementIndex) { node -> performNodeAction(node, action) }
+    }
+
+    private fun performNodeAction(node: AccessibilityNodeInfo, action: PhoneNodeAction): Boolean {
         val actionId = action.accessibilityActionId()
-        if (node.performAction(actionId)) return@withContext true
+        if (node.performAction(actionId)) return true
         // 模型可能选中了容器里的文字节点：可交互控件的点击不走父节点，免得点到整行把输入框挡住
         val climb = when (action) {
             PhoneNodeAction.CLICK, PhoneNodeAction.LONG_CLICK -> !node.isEditable
             else -> true
         }
-        if (!climb) return@withContext false
+        if (!climb) return false
         var parent = node.parent
         var depth = 0
         while (parent != null && depth < NODE_ACTION_ANCESTOR_DEPTH) {
-            if (parent.performAction(actionId)) return@withContext true
+            if (parent.performAction(actionId)) return true
             parent = parent.parent
             depth++
         }
-        false
+        return false
     }
 
     private fun PhoneNodeAction.accessibilityActionId(): Int = when (this) {
@@ -761,17 +823,19 @@ class PhoneUseAccessibilityService : AccessibilityService(), PhoneController {
         PhoneNodeAction.DISMISS -> AccessibilityAction.ACTION_DISMISS.id
     }
 
-    override suspend fun setText(elementIndex: Int?, text: String): Boolean = withContext(Dispatchers.Default) {
-        val target = if (elementIndex != null) nodes.getOrNull(elementIndex) else focusedInput()
-        // 模型可能选中了输入框外面的容器
-        val input = target?.let { if (it.isEditable) it else it.firstEditableDescendant() }
-            ?: return@withContext false
-        // 拿到输入焦点，之后按回车才会落在这个输入框上
-        input.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
-        input.performAction(
-            AccessibilityNodeInfo.ACTION_SET_TEXT,
-            Bundle().apply { putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text) },
-        )
+    override suspend fun setText(
+        snapshot: PhoneScreen,
+        elementIndex: Int,
+        text: String,
+    ): Boolean = withContext(Dispatchers.Default) {
+        withObservedNode(snapshot, elementIndex) { input ->
+            if (!input.isEditable) return@withObservedNode false
+            input.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
+            input.performAction(
+                AccessibilityNodeInfo.ACTION_SET_TEXT,
+                Bundle().apply { putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text) },
+            )
+        }
     }
 
     private fun focusedInput(): AccessibilityNodeInfo? {
@@ -781,15 +845,6 @@ class PhoneUseAccessibilityService : AccessibilityService(), PhoneController {
         } finally {
             targets.forEach { recycleQuietly(it.root) }
         }
-    }
-
-    private fun AccessibilityNodeInfo.firstEditableDescendant(): AccessibilityNodeInfo? {
-        for (i in 0 until childCount) {
-            val child = getChild(i) ?: continue
-            if (child.isEditable) return child
-            child.firstEditableDescendant()?.let { return it }
-        }
-        return null
     }
 
     private fun performGlobalActionIfSupported(action: Int, minApi: Int): Boolean =
@@ -805,8 +860,14 @@ class PhoneUseAccessibilityService : AccessibilityService(), PhoneController {
         PhoneKey.POWER_DIALOG -> performGlobalAction(GLOBAL_ACTION_POWER_DIALOG)
         PhoneKey.LOCK_SCREEN -> performGlobalActionIfSupported(GLOBAL_ACTION_LOCK_SCREEN, Build.VERSION_CODES.P)
         PhoneKey.TAKE_SCREENSHOT -> performGlobalActionIfSupported(GLOBAL_ACTION_TAKE_SCREENSHOT, Build.VERSION_CODES.S)
-        PhoneKey.TOGGLE_SPLIT_SCREEN -> performGlobalActionIfSupported(GLOBAL_ACTION_TOGGLE_SPLIT_SCREEN, Build.VERSION_CODES.S)
-        PhoneKey.ACCESSIBILITY_SHORTCUT -> performGlobalActionIfSupported(GLOBAL_ACTION_ACCESSIBILITY_SHORTCUT, Build.VERSION_CODES.S)
+        PhoneKey.TOGGLE_SPLIT_SCREEN -> performGlobalActionIfSupported(
+            GLOBAL_ACTION_TOGGLE_SPLIT_SCREEN,
+            Build.VERSION_CODES.S,
+        )
+        PhoneKey.ACCESSIBILITY_SHORTCUT -> performGlobalActionIfSupported(
+            GLOBAL_ACTION_ACCESSIBILITY_SHORTCUT,
+            Build.VERSION_CODES.S,
+        )
         PhoneKey.ENTER -> withContext(Dispatchers.Default) {
             check(Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                 "Enter needs Android 11 or later. Tap the search or send button on screen instead."

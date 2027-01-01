@@ -86,6 +86,7 @@ import me.rerere.hugeicons.stroke.Tick01
 import me.rerere.hugeicons.stroke.Wrench01
 import me.rerere.rikkahub.R
 import me.rerere.rikkahub.data.ai.tools.local.ASK_USER_TOOL_NAME
+import me.rerere.rikkahub.data.ai.tools.local.phoneUseApprovalSummary
 import me.rerere.rikkahub.data.ai.tools.local.PHONE_USE_TOOL_NAME
 import me.rerere.rikkahub.data.ai.tools.local.phoneUseActionOf
 import me.rerere.rikkahub.data.model.GenerationPhase
@@ -412,7 +413,11 @@ private fun PendingToolCard(
             )
             if (!isAskUser && tool.input.isNotBlank()) {
                 Text(
-                    text = tool.input.take(300),
+                    text = if (tool.toolName == PHONE_USE_TOOL_NAME) {
+                        phoneUseApprovalSummary(tool.input)
+                    } else {
+                        tool.input.take(300)
+                    },
                     style = MaterialTheme.typography.bodySmall,
                     fontFamily = FontFamily.Monospace,
                     color = MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.8f),

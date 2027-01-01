@@ -154,6 +154,35 @@ class AgentLoopTest {
     }
 
     @Test
+    fun `snapshot approval belongs to the decided call even when auto siblings share metadata`() = runTest {
+        val policy = SnapshotApproval { args ->
+            if ("write" in args.jsonObject) "one" else null
+        }
+        val other = SnapshotApproval { "one" }
+        val guarded = Tool("guarded", "", needsApproval = policy) {
+            assertFalse(other.isApproved("one"))
+            assertFalse(policy.isApproved("two"))
+            listOf(UIMessagePart.Text(if (policy.isApproved("one")) "approved" else "automatic"))
+        }
+        val metadata = Json.parseToJsonElement("""{"existing":"kept"}""").jsonObject
+        val write = UIMessagePart.Tool("write", "guarded", """{"write":true}""", metadata = metadata)
+        val waiting = runToEnd(request(listOf(assistant(write)), listOf(guarded))).finished()
+        assertEquals(AgentFinishReason.AwaitingApproval(setOf("write")), waiting.reason)
+        val card = waiting.message.tool("write")
+        assertEquals(metadata["existing"], card.metadata?.get("existing"))
+        val sibling = card.copy(toolCallId = "read", input = "{}", approvalState = ToolApprovalState.Auto)
+        val approved = assistant(card, sibling).withApproval("write", ToolApprovalState.Approved)
+        provider.stream {
+            text("done")
+            finish()
+        }
+        val resumed = runToEnd(request(listOf(approved), listOf(guarded.copy()))).finished()
+        assertEquals("approved", resumed.message.tool("write").outputText())
+        assertEquals("automatic", resumed.message.tool("read").outputText())
+        assertFalse(policy.isApproved("one"))
+    }
+
+    @Test
     fun `resuming after approval runs every remaining tool in call order`() = runTest {
         val executed = mutableListOf<String>()
         val tools = listOf(
