@@ -1,7 +1,6 @@
 package me.rerere.rikkahub.ui.components.message
 
-import android.content.Intent
-import android.util.Log
+import android.content.ActivityNotFoundException
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
@@ -20,10 +19,16 @@ import androidx.compose.material3.SheetValue
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -31,14 +36,9 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.core.content.FileProvider
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import kotlinx.serialization.json.contentOrNull
-import kotlinx.serialization.json.JsonObject
-import kotlinx.serialization.json.jsonPrimitive
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.File02
@@ -48,187 +48,234 @@ import me.rerere.rikkahub.AppScope
 import me.rerere.rikkahub.R
 import me.rerere.rikkahub.data.model.Assistant
 import me.rerere.rikkahub.data.repository.WorkspaceRepository
+import me.rerere.rikkahub.data.workspace.WorkspaceFileDelivery
+import me.rerere.rikkahub.data.workspace.WorkspaceFileInfo
+import me.rerere.rikkahub.data.workspace.WorkspaceFileReference
+import me.rerere.rikkahub.data.workspace.WorkspaceFileReferences
+import me.rerere.rikkahub.data.workspace.launchWorkspaceDelivery
+import me.rerere.rikkahub.data.workspace.workspaceFileError
 import me.rerere.rikkahub.ui.context.LocalToaster
-import me.rerere.rikkahub.utils.exportToUriViaTempFile
+import me.rerere.rikkahub.utils.fileSizeToString
 import me.rerere.ui.toast.ToastType
+import me.rerere.workspace.WorkspaceLayout
 import org.koin.compose.koinInject
-import java.io.File
 
-private const val DEFAULT_VISIBLE_COUNT = 3
-private val WORKSPACE_FILE_TOOL_NAMES = setOf("workspace_write_file", "workspace_edit_file")
+private const val FILES_PER_PAGE = 3
 
-@OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun EditedFilesList(
     parts: List<UIMessagePart>,
     assistant: Assistant?,
 ) {
     val workspaceId = assistant?.workspaceId?.toString() ?: return
-    val editedFiles = remember(parts) {
-        parts.filterIsInstance<UIMessagePart.Tool>()
-            .filter { it.toolName in WORKSPACE_FILE_TOOL_NAMES && it.isExecuted }
-            .mapNotNull { tool ->
-(tool.inputAsJson() as? JsonObject)?.get("path")?.jsonPrimitive?.contentOrNull
-            }
-            .distinct()
+    key(workspaceId) { WorkspaceFileChips(parts, workspaceId) }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun WorkspaceFileChips(parts: List<UIMessagePart>, workspaceId: String) {
+    val repository: WorkspaceRepository = koinInject()
+    val delivery = remember(repository) { WorkspaceFileDelivery(repository) }
+    val layout by produceState<WorkspaceLayout?>(null, repository, workspaceId) {
+        value = try {
+            repository.layout(workspaceId)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            null
+        }
     }
-    if (editedFiles.isEmpty()) return
+    val references by produceState<List<WorkspaceFileReference>>(emptyList(), parts, layout) {
+        value = withContext(Dispatchers.Default) { WorkspaceFileReferences.collect(parts, layout) }
+    }
+    if (references.isEmpty()) return
 
-    val context = LocalContext.current
-    val scope = rememberCoroutineScope()
+    val context = LocalContext.current.applicationContext
     val toaster = LocalToaster.current
-    val workspaceRepository: WorkspaceRepository = koinInject()
+    val onFailure: (Exception) -> Unit = {
+        toaster.show(context.getString(it.workspaceFileError()), type = ToastType.Error)
+    }
     val appScope: AppScope = koinInject()
-
-    var selectedPath by remember { mutableStateOf<String?>(null) }
-    var expanded by remember { mutableStateOf(false) }
-    val visibleFiles = if (expanded) editedFiles else editedFiles.take(DEFAULT_VISIBLE_COUNT)
-    val hasMore = editedFiles.size > DEFAULT_VISIBLE_COUNT
-
-    val exportLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.CreateDocument("*/*"),
-    ) { uri ->
-        val path = selectedPath.also { selectedPath = null } ?: return@rememberLauncherForActivityResult
-        if (uri == null) return@rememberLauncherForActivityResult
-        // MOD: SSH 工作区的大文件要读很久，放在应用作用域里，消息滚出列表或离开聊天页不会把导出打断
-        appScope.launch {
-            context.exportToUriViaTempFile(uri, toaster) { output ->
-                workspaceRepository.exportAbsoluteFile(workspaceId, path, output)
+    var visibleCount by remember { mutableIntStateOf(FILES_PER_PAGE) }
+    val visible = remember(references, visibleCount) { references.take(visibleCount) }
+    val inspected = remember(delivery) { mutableStateMapOf<String, WorkspaceFileInfo?>() }
+    val retries = remember(delivery) { mutableStateMapOf<String, Int>() }
+    // Streaming text can add or reorder paths. Keep existing checks alive and inspect only visible paths.
+    visible.forEach { reference ->
+        key(reference.path) {
+            DisposableEffect(inspected) {
+                onDispose {
+                    inspected.remove(reference.path)
+                    retries.remove(reference.path)
+                }
+            }
+            LaunchedEffect(delivery, reference.lastWriteId, retries[reference.path]) {
+                inspected[reference.path] = delivery.inspect(workspaceId, reference, preview = true)
             }
         }
     }
 
+    var checking by remember { mutableStateOf<WorkspaceFileReference?>(null) }
+    var selected by remember { mutableStateOf<WorkspaceFileInfo?>(null) }
+    checking?.let { reference ->
+        LaunchedEffect(delivery, reference) {
+            // An old message can stay visible long after its file has been deleted.
+            selected = delivery.inspect(workspaceId, reference)
+            inspected[reference.path] = selected
+            if (selected == null) {
+                toaster.show(context.getString(R.string.chat_workspace_file_unavailable), type = ToastType.Error)
+            }
+            checking = null
+        }
+    }
+
+    var exportPath by rememberSaveable { mutableStateOf<String?>(null) }
+    val exportLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("*/*"),
+    ) { uri ->
+        val path = exportPath.also { exportPath = null } ?: return@rememberLauncherForActivityResult
+        if (uri == null) return@rememberLauncherForActivityResult
+        val reference = references.firstOrNull { it.path == path }
+        if (reference == null) {
+            toaster.show(context.getString(R.string.chat_workspace_file_unavailable), type = ToastType.Error)
+            return@rememberLauncherForActivityResult
+        }
+        appScope.launchWorkspaceDelivery(onFailure) {
+            delivery.saveToUri(context, workspaceId, reference, uri)
+        }
+    }
+
+    val results = inspected.toMap()
+    val unavailable = remember(visible, results) {
+        visible.filter {
+            it.source != WorkspaceFileReference.Source.SHELL && it.path in results && results[it.path] == null
+        }
+    }
+    if (unavailable.isNotEmpty()) {
+        Text(
+            text = stringResource(
+                R.string.chat_workspace_file_missing_names,
+                unavailable.joinToString { it.path.substringAfterLast('/') },
+            ),
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
+        )
+    }
     FlowRow(
         horizontalArrangement = Arrangement.spacedBy(6.dp),
         verticalArrangement = Arrangement.spacedBy(2.dp),
     ) {
-        visibleFiles.forEach { path ->
-            val fileName = remember(path) { path.substringAfterLast('/') }
+        if (unavailable.isNotEmpty()) {
             ChatMessageFileChip(
-                text = fileName,
-                onClick = { selectedPath = path },
+                text = stringResource(R.string.chat_page_notice_retry),
+                onClick = {
+                    unavailable.forEach {
+                        inspected.remove(it.path)
+                        retries[it.path] = (retries[it.path] ?: 0) + 1
+                    }
+                },
+            )
+        }
+        visible.forEach { reference ->
+            val info = results[reference.path] ?: return@forEach
+            ChatMessageFileChip(
+                text = info.name,
+                onClick = { checking = reference },
                 icon = {
                     Icon(
                         imageVector = HugeIcons.File02,
-                        contentDescription = null,
+                        contentDescription = stringResource(R.string.chat_workspace_file_actions),
                         modifier = Modifier.size(16.dp),
                     )
                 },
             )
         }
-        if (hasMore && !expanded) {
+        if (references.size > visibleCount && visible.all { it.path in results }) {
             ChatMessageFileChip(
-                text = "+${editedFiles.size - DEFAULT_VISIBLE_COUNT}",
-                onClick = { expanded = true },
+                text = stringResource(R.string.chat_workspace_file_more),
+                onClick = { visibleCount += FILES_PER_PAGE },
                 color = MaterialTheme.colorScheme.surfaceContainerHigh,
             )
         }
     }
 
-    if (selectedPath != null) {
-        val path = selectedPath!!
-        val fileName = remember(path) { path.substringAfterLast('/') }
-        ModalBottomSheet(
-            onDismissRequest = { selectedPath = null },
-            sheetState = rememberBottomSheetState(
-                initialValue = SheetValue.Hidden,
-                enabledValues = setOf(SheetValue.Hidden, SheetValue.Expanded),
-            ),
+    val info = selected ?: return
+    ModalBottomSheet(
+        onDismissRequest = { selected = null },
+        sheetState = rememberBottomSheetState(
+            initialValue = SheetValue.Hidden,
+            enabledValues = setOf(SheetValue.Hidden, SheetValue.Expanded),
+        ),
+    ) {
+        Column(
+            modifier = Modifier.fillMaxWidth().padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(16.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                Text(
-                    text = fileName,
-                    style = MaterialTheme.typography.titleMedium,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                Card(
-                    onClick = {
-                        val p = selectedPath ?: return@Card
-                        exportLauncher.launch(p.substringAfterLast('/'))
-                    },
-                    shape = MaterialTheme.shapes.medium,
-                ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(16.dp),
-                        modifier = Modifier
-                            .padding(16.dp)
-                            .fillMaxWidth(),
-                    ) {
-                        Icon(
-                            imageVector = HugeIcons.FileImport,
-                            contentDescription = null,
-                            modifier = Modifier.padding(4.dp),
-                        )
-                        Text(
-                            text = stringResource(R.string.common_export),
-                            style = MaterialTheme.typography.titleMedium,
-                        )
+            Text(
+                text = info.name,
+                style = MaterialTheme.typography.titleMedium,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Text(
+                text = "${info.mimeType} · ${info.sizeBytes.fileSizeToString()}",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            DeliveryAction(
+                icon = HugeIcons.File02,
+                label = stringResource(R.string.chat_workspace_file_open),
+                onClick = {
+                    selected = null
+                    appScope.launchWorkspaceDelivery(onFailure) {
+                        delivery.open(context, workspaceId, info.reference)
                     }
-                }
-                Card(
-                    onClick = {
-                        val p = selectedPath ?: return@Card
-                        selectedPath = null
-                        scope.launch {
-                            try {
-                                val file = withContext(Dispatchers.IO) {
-                                    val dir = File(context.cacheDir, "workspace_share").apply { mkdirs() }
-                                    File(dir, p.substringAfterLast('/')).also { file ->
-                                        file.outputStream().use { output ->
-                                            workspaceRepository.exportAbsoluteFile(workspaceId, p, output)
-                                        }
-                                    }
-                                }
-                                val uri = FileProvider.getUriForFile(
-                                    context,
-                                    "${context.packageName}.fileprovider",
-                                    file,
-                                )
-                                val intent = Intent(Intent.ACTION_SEND).apply {
-                                    type = "application/octet-stream"
-                                    putExtra(Intent.EXTRA_STREAM, uri)
-                                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                                }
-                                context.startActivity(Intent.createChooser(intent, null))
-                            } catch (e: CancellationException) {
-                                throw e
-                            } catch (e: Exception) {
-                                Log.e("ChatMessageEditedFiles", "share edited file failed", e)
-                                toaster.show(
-                                    context.getString(R.string.chat_page_export_failed, e.message.orEmpty()),
-                                    type = ToastType.Error,
-                                )
-                            }
-                        }
-                    },
-                    shape = MaterialTheme.shapes.medium,
-                ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(16.dp),
-                        modifier = Modifier
-                            .padding(16.dp)
-                            .fillMaxWidth(),
-                    ) {
-                        Icon(
-                            imageVector = HugeIcons.Share08,
-                            contentDescription = null,
-                            modifier = Modifier.padding(4.dp),
-                        )
-                        Text(
-                            text = stringResource(R.string.common_share),
-                            style = MaterialTheme.typography.titleMedium,
-                        )
+                },
+            )
+            DeliveryAction(
+                icon = HugeIcons.FileImport,
+                label = stringResource(R.string.common_save),
+                onClick = {
+                    selected = null
+                    exportPath = info.reference.path
+                    try {
+                        exportLauncher.launch(info.name)
+                    } catch (error: ActivityNotFoundException) {
+                        exportPath = null
+                        onFailure(error)
                     }
-                }
-            }
+                },
+            )
+            DeliveryAction(
+                icon = HugeIcons.Share08,
+                label = stringResource(R.string.common_share),
+                onClick = {
+                    selected = null
+                    appScope.launchWorkspaceDelivery(onFailure) {
+                        delivery.share(context, workspaceId, info.reference)
+                    }
+                },
+            )
+        }
+    }
+}
+
+@Composable
+private fun DeliveryAction(
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    label: String,
+    onClick: () -> Unit,
+) {
+    Card(onClick = onClick, shape = MaterialTheme.shapes.medium) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(16.dp),
+            modifier = Modifier.padding(16.dp).fillMaxWidth(),
+        ) {
+            Icon(imageVector = icon, contentDescription = null, modifier = Modifier.padding(4.dp))
+            Text(text = label, style = MaterialTheme.typography.titleMedium)
         }
     }
 }

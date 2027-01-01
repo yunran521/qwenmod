@@ -41,6 +41,11 @@ class LocalWorkspaceBackendTest {
         assertFalse(layout.isWritable("/upload/a.txt"))
         assertFalse(layout.isWritable("/workspace-other/a.txt"))
         assertFalse(layout.isWritable("/"))
+        assertEquals("/workspace/a.txt", layout.resolveDeliveryPath("/workspace/a.txt"))
+        assertEquals("/skills/a.txt", layout.resolveDeliveryPath("/skills/a.txt"))
+        assertEquals("/upload/a.txt", layout.resolveDeliveryPath("/upload/a.txt"))
+        assertEquals(null, layout.resolveDeliveryPath("/upload/../etc/passwd"))
+        assertEquals(null, layout.resolveDeliveryPath("/skills-other/a.txt"))
     }
 
     @Test

@@ -1,0 +1,11 @@
+<?xml version='1.0' encoding='UTF-8'?>
+<resources>
+  <string name="chat_workspace_file_open">開啟</string>
+  <string name="chat_workspace_file_actions">工作區檔案操作</string>
+  <string name="chat_workspace_file_more">檢查更多檔案</string>
+  <string name="chat_workspace_file_unavailable">工作區檔案無法使用或已刪除。</string>
+  <string name="chat_workspace_file_missing_names">無法使用或已刪除 · %1$s</string>
+  <string name="chat_workspace_file_unbound">未連結工作區，或檔案路徑無法使用。</string>
+  <string name="chat_workspace_file_delivery_failed">無法傳送工作區檔案。</string>
+  <string name="chat_workspace_file_too_large">檔案過大，無法開啟或分享，請先儲存。</string>
+</resources>

@@ -1,0 +1,11 @@
+<?xml version='1.0' encoding='UTF-8'?>
+<resources>
+  <string name="chat_workspace_file_open">Öffnen</string>
+  <string name="chat_workspace_file_actions">Aktionen für die Datei im Arbeitsbereich</string>
+  <string name="chat_workspace_file_more">Weitere Dateien prüfen</string>
+  <string name="chat_workspace_file_unavailable">Die Datei im Arbeitsbereich ist nicht verfügbar oder wurde gelöscht.</string>
+  <string name="chat_workspace_file_missing_names">Nicht verfügbar oder gelöscht · %1$s</string>
+  <string name="chat_workspace_file_unbound">Kein Arbeitsbereich verknüpft oder Dateipfad nicht verfügbar.</string>
+  <string name="chat_workspace_file_delivery_failed">Die Datei aus dem Arbeitsbereich konnte nicht übertragen werden.</string>
+  <string name="chat_workspace_file_too_large">Die Datei ist zu groß zum Öffnen oder Teilen. Speichere sie zuerst.</string>
+</resources>

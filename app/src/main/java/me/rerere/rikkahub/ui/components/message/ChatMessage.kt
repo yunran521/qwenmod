@@ -76,13 +76,20 @@ import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.File02
 import me.rerere.hugeicons.stroke.MusicNote03
 import me.rerere.hugeicons.stroke.Video01
+import me.rerere.rikkahub.AppScope
 import me.rerere.rikkahub.R
-import me.rerere.rikkahub.data.datastore.ChainOfThoughtStyle
 import me.rerere.rikkahub.Screen
+import me.rerere.rikkahub.data.datastore.ChainOfThoughtStyle
 import me.rerere.rikkahub.data.model.Assistant
 import me.rerere.rikkahub.data.model.AssistantAffectScope
 import me.rerere.rikkahub.data.model.MessageNode
 import me.rerere.rikkahub.data.model.replaceRegexes
+import me.rerere.rikkahub.data.repository.WorkspaceRepository
+import me.rerere.rikkahub.data.workspace.WorkspaceFileDelivery
+import me.rerere.rikkahub.data.workspace.WorkspaceFileReference
+import me.rerere.rikkahub.data.workspace.WorkspaceFileReferences
+import me.rerere.rikkahub.data.workspace.launchWorkspaceDelivery
+import me.rerere.rikkahub.data.workspace.workspaceFileError
 import me.rerere.rikkahub.ui.components.cards.HtmlCardBlock
 import me.rerere.rikkahub.ui.components.cards.HtmlCardSplitter
 import me.rerere.rikkahub.ui.components.cards.MessagePiece
@@ -101,6 +108,7 @@ import me.rerere.rikkahub.ui.context.LocalNavController
 import me.rerere.rikkahub.ui.modifier.shimmer
 import me.rerere.rikkahub.ui.context.LocalSettings
 import me.rerere.rikkahub.ui.context.LocalWorkspaceId
+import me.rerere.rikkahub.ui.context.LocalToaster
 import me.rerere.rikkahub.ui.theme.LocalChatFontFamily
 import me.rerere.rikkahub.ui.theme.rememberChatFontFamily
 import me.rerere.rikkahub.utils.JsonInstant
@@ -109,6 +117,9 @@ import me.rerere.rikkahub.utils.urlDecode
 import me.rerere.ui.charts.ChartCard
 import me.rerere.ui.charts.ChartSpec
 import me.rerere.ui.webview.WebViewContentCache
+import me.rerere.ui.toast.ToastType
+import org.koin.compose.koinInject
+import java.lang.ref.WeakReference
 import java.util.Locale
 import kotlin.time.Duration.Companion.milliseconds
 
@@ -326,6 +337,11 @@ private fun MessagePartsBlock(
 ) {
     val context = LocalContext.current
     val navController = LocalNavController.current
+    val toaster = LocalToaster.current
+    val appScope: AppScope = koinInject()
+    val workspaceRepository: WorkspaceRepository = koinInject()
+    val workspaceDelivery = remember(workspaceRepository) { WorkspaceFileDelivery(workspaceRepository) }
+    val workspaceId = assistant?.workspaceId?.toString()
     // 消息输出HapticFeedback
     val hapticFeedback = LocalHapticFeedback.current
     val settings = LocalSettings.current
@@ -346,6 +362,34 @@ private fun MessagePartsBlock(
                             context.openUrl(url)
                             return@handler
                         }
+                    }
+                }
+            }
+        }
+    }
+    val handleLinkClick: (String) -> Unit = remember(workspaceId, workspaceRepository, workspaceDelivery, context, toaster, appScope) {
+        val appContext = context.applicationContext
+        // Only the browser fallback needs the Activity. Don't retain it during a slow SSH read.
+        val browserContext = WeakReference(context)
+        return@remember { url ->
+            if (!url.startsWith('/') && !WorkspaceFileReferences.isWorkspaceLike(url)) {
+                context.openUrl(url)
+            } else {
+                appScope.launchWorkspaceDelivery(
+                    onFailure = { toaster.show(appContext.getString(it.workspaceFileError()), type = ToastType.Error) },
+                ) {
+                    val layout = workspaceId?.let { workspaceRepository.layout(it) }
+                    val path = WorkspaceFileReferences.resolve(url, layout)
+                    if (workspaceId != null && path != null) {
+                        workspaceDelivery.open(
+                            appContext,
+                            workspaceId,
+                            WorkspaceFileReference(path, WorkspaceFileReference.Source.MARKDOWN),
+                        )
+                    } else if (WorkspaceFileReferences.isWorkspaceLike(url, layout)) {
+                        toaster.show(appContext.getString(R.string.chat_workspace_file_unbound), type = ToastType.Error)
+                    } else {
+                        browserContext.get()?.openUrl(url)
                     }
                 }
             }
@@ -491,6 +535,7 @@ private fun MessagePartsBlock(
                             CardMessagePieces(
                                 pieces = cardPieces,
                                 onClickCitation = handleClickCitation,
+                                onLinkClick = handleLinkClick,
                             )
                         }
                         val textContent = @Composable {
@@ -509,7 +554,8 @@ private fun MessagePartsBlock(
                                     } else {
                                         MarkdownBlock(
                                             content = processedContent,
-                                            onClickCitation = handleClickCitation
+                                            onClickCitation = handleClickCitation,
+                                            onLinkClick = handleLinkClick,
                                         )
                                     }
                                 }
@@ -553,6 +599,7 @@ private fun MessagePartsBlock(
                                                             content = paragraph,
                                                             streaming = paragraphStreaming,
                                                             onClickCitation = handleClickCitation,
+                                                            onLinkClick = handleLinkClick,
                                                         )
                                                     }
                                                 }
@@ -567,6 +614,7 @@ private fun MessagePartsBlock(
                                             content = processedContent,
                                             streaming = streamingText,
                                             onClickCitation = handleClickCitation,
+                                            onLinkClick = handleLinkClick,
                                             modifier = if (streamingText || hasInlinePreview) {
                                                 Modifier
                                             } else {
@@ -678,6 +726,7 @@ private val BubblePressedCorner = 12.dp
 private fun CardMessagePieces(
     pieces: List<MessagePiece>,
     onClickCitation: (String) -> Unit,
+    onLinkClick: ((String) -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     Column(
@@ -691,6 +740,7 @@ private fun CardMessagePieces(
                         MarkdownBlock(
                             content = piece.content,
                             onClickCitation = onClickCitation,
+                            onLinkClick = onLinkClick,
                         )
                     }
                     is MessagePiece.HtmlCard -> HtmlCardBlock(

@@ -32,6 +32,7 @@ import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.nio.file.Files
 import java.util.Base64
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -265,6 +266,52 @@ class SshWorkspaceBackendTest {
     }
 
     @Test
+    fun absoluteReadsStayUnderTheNormalizedWorkspaceDirectory() {
+        val backend = backend()
+        File(remoteDir, "report(1)+.txt").writeText("ok")
+        val file = "$TEST_REMOTE_DIR/a/.././report(1)+.txt"
+        assertEquals(2L, backend.absoluteFileSize(file))
+        val output = ByteArrayOutputStream()
+        backend.exportAbsoluteFile(file, output)
+        assertEquals("ok", output.toString(Charsets.UTF_8.name()))
+
+        val sibling = tempFolder.newFolder("remote-other")
+        File(sibling, "private").writeText("outside")
+        for (path in listOf(
+            "/remote-other/private",
+            "$TEST_REMOTE_DIR/../remote-other/private",
+            "$TEST_REMOTE_DIR/..\\remote-other/private",
+            "/workspace/private",
+            "/tmp/private",
+            "/upload/private",
+        )) {
+            assertThrows(IllegalArgumentException::class.java) { backend.absoluteFileSize(path) }
+            val rejected = ByteArrayOutputStream()
+            assertThrows(IllegalArgumentException::class.java) { backend.exportAbsoluteFile(path, rejected) }
+            assertEquals(0, rejected.size())
+        }
+    }
+
+    @Test
+    fun absoluteReadsRejectSymlinkEscapesInFilesAndAncestors() {
+        assumeTrue("Requires POSIX symlinks", !isWindowsHost)
+        val backend = backend()
+        val outside = tempFolder.newFolder("outside")
+        File(outside, "private").writeText("outside")
+        val root = remoteDir.toPath()
+        val relative = root.relativize(outside.toPath())
+        Files.createSymbolicLink(root.resolve("link"), relative.resolve("private"))
+        Files.createSymbolicLink(root.resolve("dir"), relative)
+        for (path in listOf("$TEST_REMOTE_DIR/link", "$TEST_REMOTE_DIR/dir/private")) {
+            // Servers may themselves refuse to resolve the symlink.
+            assertThrows(Exception::class.java) { backend.absoluteFileSize(path) }
+            val output = ByteArrayOutputStream()
+            assertThrows(Exception::class.java) { backend.exportAbsoluteFile(path, output) }
+            assertEquals(0, output.size())
+        }
+    }
+
+    @Test
     fun wildcardCharactersAreLiteral() {
         // Windows NTFS 不允许文件名包含 * ?，无法在本地模拟远端 POSIX 文件名
         assumeTrue("Windows 文件系统不支持 * ? 文件名", !isWindowsHost)
@@ -273,6 +320,9 @@ class SshWorkspaceBackendTest {
         backend.writeText("axb.txt", "x", overwrite = true)
 
         assertEquals("star", backend.readText("a*b.txt"))
+        val output = ByteArrayOutputStream()
+        backend.exportAbsoluteFile("$TEST_REMOTE_DIR/a*b.txt", output)
+        assertEquals("star", output.toString(Charsets.UTF_8.name()))
         assertTrue(backend.deleteFile(WorkspaceStorageArea.FILES, "a*b.txt", recursive = false))
         assertTrue(File(remoteDir, "axb.txt").exists())
     }

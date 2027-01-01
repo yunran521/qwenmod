@@ -19,6 +19,7 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import me.rerere.ai.ui.UIMessagePart
+import me.rerere.rikkahub.R
 import me.rerere.rikkahub.TestPlatformSupport
 import me.rerere.rikkahub.data.datastore.SettingsStore
 import me.rerere.rikkahub.data.db.dao.WorkspaceDAO
@@ -26,18 +27,22 @@ import me.rerere.rikkahub.data.db.entity.WorkspaceEntity
 import me.rerere.rikkahub.data.model.StorageMountKind
 import me.rerere.rikkahub.data.model.WorkspaceStorageMount
 import me.rerere.rikkahub.data.repository.WorkspaceRepository
+import me.rerere.rikkahub.data.workspace.WorkspaceFileDelivery
+import me.rerere.rikkahub.data.workspace.WorkspaceFileReference
+import me.rerere.rikkahub.data.workspace.workspaceFileError
 import me.rerere.rikkahub.ui.pages.extensions.workspace.saveWorkspaceEditorText
 import me.rerere.rikkahub.utils.JsonInstant
 import me.rerere.workspace.RootfsInstaller
 import me.rerere.workspace.WorkspaceFileEntry
 import me.rerere.workspace.WorkspaceManager
-import me.rerere.workspace.WorkspaceType
 import me.rerere.workspace.WorkspaceShellStatus
+import me.rerere.workspace.WorkspaceType
 import me.rerere.workspace.ssh.SshConnectionPool
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Assume.assumeTrue
@@ -45,7 +50,9 @@ import org.junit.Before
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
+import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.FileNotFoundException
 import java.io.IOException
 import java.nio.file.Files
 import java.nio.file.StandardWatchEventKinds.ENTRY_CREATE
@@ -152,6 +159,31 @@ class WorkspaceVaultToolsTest {
     fun tearDown() {
         sshPool.close()
         storeScope.cancel()
+    }
+
+    @Test
+    fun workspaceDeliveryRechecksDeletedFilesAndAcceptsEmptyFiles() = runTest {
+        // Test /workspace independently of the vault fixture's host-specific bind mount.
+        val id = "ws-delivery"
+        manager.ensureWorkspace(id)
+        dao.upsert(WorkspaceEntity(id = id, name = "Delivery", root = id, createdAt = 1L, updatedAt = 1L))
+        assertEquals("/workspace", repository.layout(id)?.workspaceDir)
+        val delivery = WorkspaceFileDelivery(repository)
+        val reference = WorkspaceFileReference("/workspace/a+b%20.txt", WorkspaceFileReference.Source.TOOL)
+        val file = File(manager.filesDir(id), "a+b%20.txt")
+        assertNull(delivery.inspect(id, reference))
+        file.writeText("")
+        assertEquals(0L, delivery.inspect(id, reference)?.sizeBytes)
+        file.writeText("ready")
+        val output = ByteArrayOutputStream()
+        delivery.writeTo(id, reference, output)
+        assertEquals("ready", output.toString(Charsets.UTF_8.name()))
+        assertTrue(file.delete())
+        assertNull(delivery.inspect(id, reference))
+        val failure = runCatching { delivery.writeTo(id, reference, output) }.exceptionOrNull()
+        assertTrue(failure is FileNotFoundException)
+        assertEquals(R.string.chat_workspace_file_unavailable, (failure as Exception).workspaceFileError())
+        assertEquals("ready", output.toString(Charsets.UTF_8.name()))
     }
 
     @Test
@@ -338,13 +370,14 @@ class WorkspaceVaultToolsTest {
                 error("Local Markdown must not use the direct backend writer")
             }
             assertEquals("# Local", manager.filesDir(local.root).resolve(path).readText())
-            val saved = saveWorkspaceEditorText(repository, ssh.id, path, "# Remote") { id, target, content, overwrite ->
-                assertEquals(ssh.id, id)
-                assertEquals(path, target)
-                assertEquals("# Remote", content)
-                assertTrue(overwrite)
-                WorkspaceFileEntry(target, target.substringAfterLast('/'), false, content.length.toLong(), 0L)
-            }
+            val saved =
+                saveWorkspaceEditorText(repository, ssh.id, path, "# Remote") { id, target, content, overwrite ->
+                    assertEquals(ssh.id, id)
+                    assertEquals(path, target)
+                    assertEquals("# Remote", content)
+                    assertTrue(overwrite)
+                    WorkspaceFileEntry(target, target.substringAfterLast('/'), false, content.length.toLong(), 0L)
+                }
             assertEquals(path, saved.path)
             assertFalse(manager.filesDir(ssh.root).exists())
         }
@@ -365,7 +398,12 @@ class WorkspaceVaultToolsTest {
             dir.register(watcher, ENTRY_CREATE)
             val caller = Thread.currentThread()
             var stagedOffCaller = false
-            writeLocalWorkspaceAreaMarkdownAtomically(repository, workspaceId, "note.md", text = "# 新笔记") { file, bytes ->
+            writeLocalWorkspaceAreaMarkdownAtomically(
+                repository,
+                workspaceId,
+                "note.md",
+                text = "# 新笔记"
+            ) { file, bytes ->
                 stagedOffCaller = Thread.currentThread() !== caller
                 defaultAtomicStageWriter(file, bytes)
             }

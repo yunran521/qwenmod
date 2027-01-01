@@ -145,7 +145,8 @@ fun MarkdownBlock(
     modifier: Modifier = Modifier,
     style: TextStyle = LocalTextStyle.current,
     streaming: Boolean = false,
-    onClickCitation: (String) -> Unit = {}
+    onClickCitation: (String) -> Unit = {},
+    onLinkClick: ((String) -> Unit)? = null,
 ) {
     val enableLatexRendering = LocalSettings.current.displaySetting.enableLatexRendering
     val enableQuoteHighlight = LocalSettings.current.displaySetting.enableQuoteHighlight
@@ -166,6 +167,7 @@ fun MarkdownBlock(
     }
 
     val currentOnClickCitation by rememberUpdatedState(onClickCitation)
+    val currentOnLinkClick by rememberUpdatedState(onLinkClick)
     val currentStreaming = rememberUpdatedState(streaming)
     val components = remember(enableLatexRendering) {
         MarkdownComponents(
@@ -178,11 +180,14 @@ fun MarkdownBlock(
                     isStreaming = currentStreaming.value,
                 )
             },
-            image = { image, _ ->
+            image = { image, link ->
+                val clickModifier = currentOnLinkClick?.let { handler ->
+                    Modifier.clickable { handler(link ?: image.url) }
+                } ?: Modifier
                 ZoomableAsyncImage(
                     model = rememberWorkspaceImageUrl(image.url),
                     contentDescription = image.alt,
-                    modifier = Modifier
+                    modifier = clickModifier
                         .clip(RoundedCornerShape(8.dp))
                         .widthIn(min = 120.dp)
                         .heightIn(min = 120.dp),
@@ -218,6 +223,7 @@ fun MarkdownBlock(
         theme = theme,
         components = components,
         streaming = streaming,
+        onLinkClick = currentOnLinkClick,
     )
 }
 

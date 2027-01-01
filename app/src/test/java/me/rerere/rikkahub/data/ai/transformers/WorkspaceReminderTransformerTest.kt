@@ -1,6 +1,8 @@
 package me.rerere.rikkahub.data.ai.transformers
 
 import kotlinx.coroutines.test.runTest
+import me.rerere.rikkahub.data.db.entity.WorkspaceEntity
+import me.rerere.workspace.ssh.SshWorkspaceBackend
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -8,6 +10,18 @@ import org.junit.Test
 import java.io.IOException
 
 class WorkspaceReminderTransformerTest {
+
+    @Test
+    fun sshPromptKeepsShellAndDeliveryWhenDistroFilesAreOutsideTheWorkspace() {
+        val layout = SshWorkspaceBackend.layoutOf("/home/project")
+        assertNull(layout.resolveDeliveryPath("/etc/os-release"))
+        assertNull(layout.resolveDeliveryPath("/usr/lib/os-release"))
+        val workspace = WorkspaceEntity("remote", "Remote", "remote", createdAt = 0, updatedAt = 0, type = "SSH")
+        val prompt = buildSshWorkspacePrompt(workspace, layout, "/bin/bash", null, null)
+        assertTrue(prompt.contains("/bin/bash"))
+        assertTrue(prompt.contains("sandbox:/home/project/report.csv"))
+        assertTrue(prompt.contains("distribution is unknown"))
+    }
 
     @Test
     fun `os-release should prefer pretty name`() {

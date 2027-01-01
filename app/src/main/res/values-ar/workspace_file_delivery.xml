@@ -1,0 +1,11 @@
+<?xml version='1.0' encoding='UTF-8'?>
+<resources>
+  <string name="chat_workspace_file_open">فتح</string>
+  <string name="chat_workspace_file_actions">إجراءات ملف مساحة العمل</string>
+  <string name="chat_workspace_file_more">فحص المزيد من الملفات</string>
+  <string name="chat_workspace_file_unavailable">ملف مساحة العمل غير متاح أو تم حذفه.</string>
+  <string name="chat_workspace_file_missing_names">غير متاح أو محذوف · %1$s</string>
+  <string name="chat_workspace_file_unbound">لا توجد مساحة عمل مرتبطة أو أن مسار الملف غير متاح.</string>
+  <string name="chat_workspace_file_delivery_failed">تعذّر نقل ملف مساحة العمل.</string>
+  <string name="chat_workspace_file_too_large">الملف كبير جدًا لفتحه أو مشاركته. احفظه أولًا.</string>
+</resources>

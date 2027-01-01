@@ -1,0 +1,11 @@
+<?xml version='1.0' encoding='UTF-8'?>
+<resources>
+  <string name="chat_workspace_file_open">Открыть</string>
+  <string name="chat_workspace_file_actions">Действия с файлом рабочего пространства</string>
+  <string name="chat_workspace_file_more">Проверить ещё файлы</string>
+  <string name="chat_workspace_file_unavailable">Файл рабочего пространства недоступен или удалён.</string>
+  <string name="chat_workspace_file_missing_names">Недоступны или удалены · %1$s</string>
+  <string name="chat_workspace_file_unbound">Рабочее пространство не подключено или путь к файлу недоступен.</string>
+  <string name="chat_workspace_file_delivery_failed">Не удалось передать файл рабочего пространства.</string>
+  <string name="chat_workspace_file_too_large">Файл слишком большой для открытия или отправки. Сначала сохраните его.</string>
+</resources>

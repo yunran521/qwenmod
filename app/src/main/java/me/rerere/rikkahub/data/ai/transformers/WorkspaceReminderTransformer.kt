@@ -42,7 +42,7 @@ class WorkspaceReminderTransformer(
         val prompt = if (workspace.isSsh()) {
             val environment = remoteEnvironments.get(workspaceId, workspace.sshConfig) {
                 // shell 探测需要连接, 失败时不再读发行版, 以免再等一次超时
-                RemoteEnvironment(shell = workspaceRepository.shell(workspaceId), distro = readDistroName(workspaceId))
+                RemoteEnvironment(shell = workspaceRepository.shell(workspaceId), distro = readDistroName(workspaceId, layout))
             }.getOrElse { e ->
                 Log.w("WorkspaceReminder", "Workspace unreachable: $workspaceId", e)
                 return messages.withPrompt(buildUnreachablePrompt(workspace, layout, e))
@@ -101,8 +101,9 @@ class WorkspaceReminderTransformer(
         }
     }
 
-    private suspend fun readDistroName(workspaceId: String): String? =
+    private suspend fun readDistroName(workspaceId: String, sshLayout: WorkspaceLayout? = null): String? =
         OS_RELEASE_PATHS.firstNotNullOfOrNull { path ->
+            if (sshLayout != null && sshLayout.resolveDeliveryPath(path) == null) return@firstNotNullOfOrNull null
             readRootfsText(workspaceId, path, MAX_OS_RELEASE_BYTES)?.let(::parseOsReleaseName)
         }
 
@@ -222,6 +223,9 @@ internal fun buildWorkspacePrompt(
         "  - `workspace_shell_output` / `workspace_shell_kill`: read the output of, or stop, a command started with `run_in_background`."
     )
     appendLine(
+        "- When delivering a generated file, include a Markdown link such as `[report.csv](sandbox:/workspace/report.csv)` in your final response."
+    )
+    appendLine(
         "- Start long-running commands such as dev servers, watchers or long builds with `run_in_background` instead of appending `&`: processes left running with `&` are killed when the shell call returns. When a background command finishes you are notified with its exit code and the last lines of its output, so do not poll it; keep working on anything that does not depend on it, or end your reply if there is nothing else to do."
     )
     appendLine(
@@ -284,6 +288,8 @@ internal fun buildSshWorkspacePrompt(
     )
     if (distro != null) {
         appendLine("- The remote operating system is $distro.")
+    } else {
+        appendLine("- The remote distribution is unknown. Do not assume a particular package manager.")
     }
     appendShellLine(shell)
     appendLine("- Available tools:")
@@ -292,6 +298,9 @@ internal fun buildSshWorkspacePrompt(
         "  - `workspace_search_notes`: search Markdown notes (`.md` / `.markdown`) in the workspace by query or frontmatter tag (read-only; skips `.obsidian/`, `.git/`, and binary files)."
     )
     appendLine("  - `workspace_shell`: run shell commands on the remote machine (defaults to the workspace directory).")
+    appendLine(
+        "- When delivering a generated file, include a Markdown link using its absolute path, such as `[report.csv](sandbox:${layout.workspaceDir.trimEnd('/')}/report.csv)`."
+    )
     appendLine(
         "- Obsidian vault configuration directories (`.obsidian/`) are write-protected: never create, modify, or delete files inside any `.obsidian/` path."
     )

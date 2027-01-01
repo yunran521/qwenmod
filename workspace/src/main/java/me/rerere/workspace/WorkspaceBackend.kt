@@ -77,7 +77,17 @@ data class WorkspaceLayout(
     val approvalRoots: List<String> = emptyList(),
     /** 本地 PRoot 工作区的软链解析器, 让审批判定按 PRoot 内真实落点走; 其他环境为 null */
     val pathResolver: WorkspacePathResolver? = null,
+    /** Only local PRoot opts into additional delivery roots. SSH is confined to workspaceDir. */
+    val localDeliveryRoots: List<String> = emptyList(),
 ) {
+    /** Check a literal file path independently of the shell's write/approval policy. */
+    fun resolveDeliveryPath(path: String): String? {
+        if ('\u0000' in path || '\\' in path || path.startsWith("//")) return null
+        val normalized = normalizeAbsolutePath(path) ?: return null
+        fun under(root: String) = root == "/" || normalized == root || normalized.startsWith("$root/")
+        return normalized.takeIf { under(workspaceDir) || localDeliveryRoots.any(::under) }
+    }
+
     /** 存储区内的相对路径转成环境内的绝对路径 */
     fun absolutePath(area: WorkspaceStorageArea, path: String): String {
         val relative = path.trim('/')

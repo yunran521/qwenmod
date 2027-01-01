@@ -1,0 +1,11 @@
+<?xml version='1.0' encoding='UTF-8'?>
+<resources>
+  <string name="chat_workspace_file_open">Open</string>
+  <string name="chat_workspace_file_actions">Workspace file actions</string>
+  <string name="chat_workspace_file_more">Check more files</string>
+  <string name="chat_workspace_file_unavailable">This workspace file is unavailable or has been deleted.</string>
+  <string name="chat_workspace_file_missing_names">Unavailable or deleted · %1$s</string>
+  <string name="chat_workspace_file_unbound">No workspace is linked or the file path is unavailable.</string>
+  <string name="chat_workspace_file_delivery_failed">Could not deliver the workspace file.</string>
+  <string name="chat_workspace_file_too_large">This file is too large to open or share. Save it instead.</string>
+</resources>

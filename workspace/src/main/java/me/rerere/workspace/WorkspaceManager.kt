@@ -36,6 +36,8 @@ class WorkspaceManager(
             workspaceDir = ROOTFS_WORKSPACE_DIR,
             writableRoots = listOf(ROOTFS_WORKSPACE_DIR, "/tmp") + writable.map { it.target.trimEnd('/') },
             approvalRoots = approval.map { it.target.trimEnd('/') },
+            // Use the real PRoot bind table for both fixed and user-configured mounts.
+            localDeliveryRoots = listOf("/tmp") + mounts.map { it.target.trimEnd('/').ifEmpty { "/" } },
             // MOD r28 (F-RTOOLS-21): 传入工作区名后按 PRoot 内挂载表解析软链, 审批判定不再只看词法路径
             pathResolver = root?.let { rootName ->
                 GuestSymlinkResolver(

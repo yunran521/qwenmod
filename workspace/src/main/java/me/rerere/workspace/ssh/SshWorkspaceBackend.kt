@@ -125,17 +125,44 @@ class SshWorkspaceBackend(
         }
     }
 
-    override fun absoluteFileSize(path: String): Long {
-        val file = normalizeAbsolute(path)
-        return pool.use(id, config, retry = true) { connection ->
-            connection.sftp { it.requireFile(file, path).size }
+    override fun absoluteFileSize(path: String): Long =
+        withWorkspaceFile(path, retry = true) { _, attrs -> attrs.size }
+
+    override fun exportAbsoluteFile(path: String, outputStream: OutputStream) {
+        withWorkspaceFile(path, retry = false) { file, _ ->
+            outputStream.use { get(file.sftpQuote(), it) }
         }
     }
 
-    override fun exportAbsoluteFile(path: String, outputStream: OutputStream) {
-        val file = normalizeAbsolute(path)
-        pool.use(id, config, retry = false) { connection ->
-            connection.sftp { it.export(file, path, outputStream) }
+    private fun <T> withWorkspaceFile(
+        path: String,
+        retry: Boolean,
+        block: ChannelSftp.(String, SftpATTRS) -> T,
+    ): T {
+        val file = requireNotNull(layout.resolveDeliveryPath(path)) { "Path escapes workspace root: $path" }
+        return pool.use(id, config, retry) { connection ->
+            connection.sftp { sftp ->
+                // REALPATH takes literal paths. Use the checked target for GET, never the original alias.
+                val root = sftp.realpath(workspaceDir)
+                val target = sftp.realpath(file)
+                require(root == normalizeAbsolute(root) && target == normalizeAbsolute(target)) {
+                    "Invalid canonical workspace path"
+                }
+                val prefix = root.trimEnd('/') + "/"
+                require(target.startsWith(prefix) && target.length > prefix.length) {
+                    "Path escapes workspace root: $path"
+                }
+                // Some SFTP servers only normalize dot segments in REALPATH. Refuse any
+                // unresolved symlink, including a parent directory, before reading the file.
+                var current = root
+                for (segment in target.removePrefix(prefix).split('/').dropLast(1)) {
+                    current = current.child(segment)
+                    require(sftp.lstat(current.sftpQuote()).isDir) { "Invalid workspace directory: $path" }
+                }
+                val attrs = sftp.lstat(target.sftpQuote())
+                require(attrs.isReg) { "Path is not a file: $path" }
+                sftp.block(target, attrs)
+            }
         }
     }
 
